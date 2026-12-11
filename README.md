@@ -11,6 +11,8 @@
 [![License](https://img.shields.io/badge/license-MIT-informational)](#)
 [![Built Solo](https://img.shields.io/badge/built-solo-blue)](#)
 
+Received 19 / 20 score on lablab ai band of ai agents hackathon - [![Link](https://share.google/C2lL362eufiaThBpp)](#)
+
 </div>
 
 ---
