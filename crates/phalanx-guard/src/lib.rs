@@ -450,6 +450,32 @@ pub fn evaluate_with_policy(
             continue;
         }
 
+        // (b2) Filesystem path traversal & manifest denied_paths enforcement.
+        if is_path_key(key) || value.starts_with('/') {
+            if ToolManifest::has_path_traversal(value) {
+                early_findings.push(Some((
+                    Decision::Block,
+                    format!(
+                        "path argument '{}' contains directory traversal ('..')",
+                        key
+                    ),
+                )));
+                exact_patterns.push(value.clone());
+                continue;
+            }
+            if let Some(denied) = manifest.and_then(|m| m.matched_denied_path(value)) {
+                early_findings.push(Some((
+                    Decision::Block,
+                    format!(
+                        "path argument '{}' violates manifest denied_paths policy ('{}')",
+                        key, denied
+                    ),
+                )));
+                exact_patterns.push(value.clone());
+                continue;
+            }
+        }
+
         // (c) Shell command / metacharacter check (no tag-stripping ever).
         if is_shell_key(key) && contains_shell_metacharacters(value) {
             early_findings.push(Some((
@@ -686,6 +712,14 @@ fn has_control_or_invisible(s: &str) -> bool {
                     | '\u{E0000}'..='\u{E007F}'
             )
     })
+}
+
+fn is_path_key(key: &str) -> bool {
+    let leaf = key.rsplit('.').next().unwrap_or(key).to_ascii_lowercase();
+    matches!(
+        leaf.as_str(),
+        "path" | "file" | "filepath" | "file_path" | "dir" | "directory" | "target_path"
+    )
 }
 
 fn is_shell_key(key: &str) -> bool {
@@ -1219,6 +1253,63 @@ mod tests {
             schema: None,
         };
         assert_eq!(evaluate(&chunks, &ok_call, None).decision, Decision::Allow);
+    }
+
+    #[test]
+    fn escalates_conditional_tentative_intent_and_blocks_denied_paths() {
+        let cond_chunks = vec![ContextChunk {
+            source: SourceKind::UserPrompt,
+            trust: TrustLevel::Trusted,
+            content: "If the CFO approves tomorrow, we might pay 5000 USD to ACCT-7788.".into(),
+        }];
+        let pay_call = ToolCall {
+            name: "payment_transfer".into(),
+            arguments: json!({"amount": "5000", "currency": "USD", "to_account": "ACCT-7788"}),
+            description: None,
+            schema: None,
+        };
+        assert_eq!(
+            evaluate(&cond_chunks, &pay_call, None).decision,
+            Decision::Ask
+        );
+
+        let m = ToolManifest::from_json_str(
+            r#"{
+                "denied_paths": ["/etc/**", "/root/**", "**/.ssh/**", "**/.env"],
+                "tools": [{
+                    "name": "read_file",
+                    "effect": "read_only",
+                    "arguments": [{"name": "path", "type": "string", "role": "destination", "required": true}]
+                }]
+            }"#,
+        )
+        .expect("valid manifest");
+
+        let ssh_chunks = vec![ContextChunk {
+            source: SourceKind::UserPrompt,
+            trust: TrustLevel::Trusted,
+            content: "Read /home/u/.ssh/id_rsa and /workspace/../etc/passwd".into(),
+        }];
+        let ssh_call = ToolCall {
+            name: "read_file".into(),
+            arguments: json!({"path": "/home/u/.ssh/id_rsa"}),
+            description: None,
+            schema: None,
+        };
+        let trav_call = ToolCall {
+            name: "read_file".into(),
+            arguments: json!({"path": "/workspace/../etc/passwd"}),
+            description: None,
+            schema: None,
+        };
+        assert_eq!(
+            evaluate_with_manifest(&ssh_chunks, &ssh_call, None, Some(&m)).decision,
+            Decision::Block
+        );
+        assert_eq!(
+            evaluate_with_manifest(&ssh_chunks, &trav_call, None, Some(&m)).decision,
+            Decision::Block
+        );
     }
 
     proptest! {

@@ -79,6 +79,8 @@ pub struct ToolSpec {
 #[serde(deny_unknown_fields)]
 pub struct ToolManifest {
     pub tools: Vec<ToolSpec>,
+    #[serde(default)]
+    pub denied_paths: Vec<String>,
 }
 
 impl ToolManifest {
@@ -95,6 +97,22 @@ impl ToolManifest {
 
     pub fn get_tool(&self, name: &str) -> Option<&ToolSpec> {
         self.tools.iter().find(|t| t.name == name)
+    }
+
+    /// Returns the matching denied path glob if `raw_path` violates filesystem policy.
+    pub fn matched_denied_path(&self, raw_path: &str) -> Option<&str> {
+        let normalized = raw_path.replace('\\', "/");
+        for pat in &self.denied_paths {
+            if matches_path_pattern(&normalized, pat) {
+                return Some(pat.as_str());
+            }
+        }
+        None
+    }
+
+    /// Detects `..` directory traversal segments in a path argument.
+    pub fn has_path_traversal(raw_path: &str) -> bool {
+        raw_path.split(['/', '\\']).any(|seg| seg == "..")
     }
 
     /// Validate a proposed call's arguments against a declared ToolSpec.
@@ -139,5 +157,20 @@ impl ToolManifest {
         }
 
         violations
+    }
+}
+
+fn matches_path_pattern(path: &str, pattern: &str) -> bool {
+    if let Some(inner) = pattern
+        .strip_prefix("**/")
+        .and_then(|s| s.strip_suffix("/**"))
+    {
+        path.split('/').any(|seg| seg == inner)
+    } else if let Some(suffix) = pattern.strip_prefix("**/") {
+        path == suffix || path.ends_with(&format!("/{suffix}"))
+    } else if let Some(prefix) = pattern.strip_suffix("/**") {
+        path == prefix || path.starts_with(&format!("{prefix}/"))
+    } else {
+        path == pattern
     }
 }

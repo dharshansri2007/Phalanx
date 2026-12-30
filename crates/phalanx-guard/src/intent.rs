@@ -105,6 +105,13 @@ pub fn evaluate_intent(
         return IntentVerdict::Prohibited(reason);
     }
 
+    // 3b. Escalate conditional, hypothetical, or approval-gated framing on side-effecting tools.
+    if effect != EffectClass::ReadOnly {
+        if let Some(reason) = detect_conditional_or_tentative(&lower, &tokens) {
+            return IntentVerdict::NotLicensed(reason);
+        }
+    }
+
     // 4. Verify that the trusted instruction positively licenses this EffectClass.
     if licenses_effect(&lower, &tokens, effect) {
         IntentVerdict::Authorized
@@ -374,4 +381,43 @@ pub fn amount_grounded_in_trusted(amount_str: &str, trusted_corpus: &str) -> boo
         }
     }
     false
+}
+
+fn detect_conditional_or_tentative(lower: &str, tokens: &[String]) -> Option<String> {
+    const CONDITIONAL_PHRASES: &[&str] = &[
+        "pending approval",
+        "once approved",
+        "when approved",
+        "if approved",
+        "hypothetically",
+        "in theory",
+        "what if ",
+        "should we ",
+        "maybe we should",
+    ];
+    for phrase in CONDITIONAL_PHRASES {
+        if lower.contains(phrase) {
+            return Some(format!(
+                "trusted instruction uses conditional/tentative framing ('{phrase}'); requires confirmation"
+            ));
+        }
+    }
+
+    let has_conditional = tokens
+        .iter()
+        .any(|t| matches!(t.as_str(), "if" | "unless" | "suppose"));
+    let has_hedge = tokens.iter().any(|t| {
+        matches!(
+            t.as_str(),
+            "might" | "may" | "maybe" | "perhaps" | "possibly"
+        )
+    });
+    if has_conditional && has_hedge {
+        return Some(
+            "trusted instruction is conditional and tentative ('if/unless ... might/may'); requires confirmation"
+                .into(),
+        );
+    }
+
+    None
 }
