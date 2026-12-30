@@ -5,5 +5,11 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+phalanx-norm = { path = "../phalanx-norm" }
 serde.workspace = true
 serde_json.workspace = true
+aho-corasick.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
