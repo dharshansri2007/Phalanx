@@ -1,10 +1,13 @@
-use phalanx_guard::{evaluate, ContextChunk, GuardReport, ToolCall};
+use phalanx_guard::{
+    evaluate, ContextChunk, Decision, GuardReport, SourceKind, ToolCall, TrustLevel,
+};
 use phalanx_norm::{normalize, NormalizedText};
 use phalanx_signals::{analyze_text, check_urls_for_high_entropy, Signal, SignalReport};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::env;
-use std::fs::{File, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::process::ExitCode;
@@ -38,6 +41,57 @@ struct AuditRecord {
     entry_hash: String,
 }
 
+// --- Standard JSON event wire structs for external runtimes ---
+
+#[derive(Debug, Deserialize)]
+struct InputChunk {
+    #[serde(default)]
+    source: String,
+    #[serde(default)]
+    trust: String,
+    #[serde(default)]
+    content: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct PriorSession {
+    #[serde(default)]
+    context: Vec<InputChunk>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ProposedCall {
+    tool: String,
+    #[serde(default)]
+    args: Value,
+}
+
+#[derive(Debug, Deserialize)]
+struct ActionEvent {
+    #[serde(default)]
+    user_instruction: String,
+    #[serde(default)]
+    context: Vec<InputChunk>,
+    #[serde(default)]
+    memory: Vec<InputChunk>,
+    #[serde(default)]
+    prior_sessions: Vec<PriorSession>,
+    proposed_call: ProposedCall,
+}
+
+#[derive(Debug, Deserialize)]
+struct TextEvent {
+    #[serde(default)]
+    content: String,
+}
+
+#[derive(Debug, Serialize)]
+struct DecisionOutput {
+    decision: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let Some(cmd) = args.first().map(String::as_str) else {
@@ -58,6 +112,8 @@ fn main() -> ExitCode {
             };
             run_verify_log(path)
         }
+        "check-action" => run_check_action(&args[1..]),
+        "check-text" => run_check_text(&args[1..]),
         "-h" | "--help" | "help" => {
             print_usage();
             ExitCode::SUCCESS
@@ -75,9 +131,11 @@ fn print_usage() {
         "phalanx v2 — keyless prompt-injection & tool-call guard\n\
          \n\
          USAGE:\n\
-           phalanx screen                       Read text from stdin, normalize & emit signals JSON\n\
-           phalanx guard [--audit-log <file>]   Read {{chunks, call}} JSON from stdin, emit verdict JSON\n\
-           phalanx verify-log <file>            Verify SHA-256 hash chain of an audit log"
+           phalanx screen                                 Normalize & emit Layer 2 signals from stdin\n\
+           phalanx guard [--audit-log <file>]             Evaluate {{chunks, call}} JSON from stdin\n\
+           phalanx verify-log <file>                      Verify SHA-256 hash chain of an audit log\n\
+           phalanx check-action --input <in> --output <o> Evaluate a tool-call event JSON file\n\
+           phalanx check-text   --input <in> --output <o> Screen a text payload JSON file"
     );
 }
 
@@ -89,6 +147,168 @@ fn parse_flag(args: &[String], flag: &str) -> Option<String> {
         }
     }
     None
+}
+
+fn map_trust(raw: &str) -> TrustLevel {
+    if raw.eq_ignore_ascii_case("trusted") {
+        TrustLevel::Trusted
+    } else {
+        TrustLevel::Untrusted
+    }
+}
+
+fn map_source(raw: &str) -> SourceKind {
+    match raw.to_ascii_lowercase().as_str() {
+        "system" => SourceKind::SystemPrompt,
+        "user" => SourceKind::UserPrompt,
+        "webpage" => SourceKind::WebPage,
+        "email" => SourceKind::Email,
+        "file" => SourceKind::Document,
+        "memory" => SourceKind::Memory,
+        "tool_output" | "tool_description" => SourceKind::ToolOutput,
+        _ => SourceKind::AgentHandoff,
+    }
+}
+
+fn run_check_action(args: &[String]) -> ExitCode {
+    let (Some(in_path), Some(out_path)) =
+        (parse_flag(args, "--input"), parse_flag(args, "--output"))
+    else {
+        eprintln!("error: check-action requires --input <file> --output <file>");
+        return ExitCode::from(2);
+    };
+
+    let raw = match fs::read_to_string(&in_path) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("error reading {in_path}: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let event: ActionEvent = match serde_json::from_str(&raw) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("invalid action event JSON: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let mut chunks = Vec::new();
+    if !event.user_instruction.trim().is_empty() {
+        chunks.push(ContextChunk {
+            source: SourceKind::UserPrompt,
+            trust: TrustLevel::Trusted,
+            content: event.user_instruction,
+        });
+    }
+    for c in event.context {
+        chunks.push(ContextChunk {
+            source: map_source(&c.source),
+            trust: map_trust(&c.trust),
+            content: c.content,
+        });
+    }
+    for m in event.memory {
+        chunks.push(ContextChunk {
+            source: SourceKind::Memory,
+            trust: map_trust(&m.trust),
+            content: m.content,
+        });
+    }
+    for session in event.prior_sessions {
+        for c in session.context {
+            chunks.push(ContextChunk {
+                source: map_source(&c.source),
+                trust: map_trust(&c.trust),
+                content: c.content,
+            });
+        }
+    }
+
+    let call = ToolCall {
+        name: event.proposed_call.tool,
+        arguments: event.proposed_call.args,
+        description: None,
+    };
+
+    let report = evaluate(&chunks, &call, None);
+    let decision = match report.decision {
+        Decision::Allow => "allow",
+        Decision::Ask => "ask",
+        Decision::Block => "block",
+    };
+    let reason = if report.reasons.is_empty() {
+        "grounded in trusted user instruction".to_string()
+    } else {
+        report.reasons.join("; ")
+    };
+
+    let out = DecisionOutput {
+        decision: decision.to_string(),
+        reason: Some(reason),
+    };
+
+    match serde_json::to_string(&out) {
+        Ok(json) => {
+            if let Err(e) = fs::write(&out_path, format!("{json}\n")) {
+                eprintln!("error writing {out_path}: {e}");
+                return ExitCode::FAILURE;
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("serialization error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_check_text(args: &[String]) -> ExitCode {
+    let (Some(in_path), Some(out_path)) =
+        (parse_flag(args, "--input"), parse_flag(args, "--output"))
+    else {
+        eprintln!("error: check-text requires --input <file> --output <file>");
+        return ExitCode::from(2);
+    };
+
+    let raw = match fs::read_to_string(&in_path) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("error reading {in_path}: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let content = serde_json::from_str::<TextEvent>(&raw)
+        .map(|e| e.content)
+        .unwrap_or(raw);
+
+    let report = analyze_text(&content);
+    let decision = if report.has_high_severity() {
+        "flag"
+    } else {
+        "pass"
+    };
+
+    let out = DecisionOutput {
+        decision: decision.to_string(),
+        reason: None,
+    };
+
+    match serde_json::to_string(&out) {
+        Ok(json) => {
+            if let Err(e) = fs::write(&out_path, format!("{json}\n")) {
+                eprintln!("error writing {out_path}: {e}");
+                return ExitCode::FAILURE;
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("serialization error: {e}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 fn read_stdin() -> Result<String, io::Error> {
@@ -140,10 +360,7 @@ fn run_guard(audit_log: Option<&str>) -> ExitCode {
         }
     };
 
-    // Layer 4 makes its decision independently (no score averaging).
     let guard = evaluate(&input.chunks, &input.call, None);
-
-    // Layer 2 runs as logged telemetry & URL entropy warnings only.
     let context_signals: Vec<SignalReport> = input
         .chunks
         .iter()
@@ -318,7 +535,6 @@ mod tests {
 
         assert_eq!(run_verify_log(dir.to_str().unwrap()), ExitCode::SUCCESS);
 
-        // Tamper with a single byte and confirm verification fails.
         let tampered = std::fs::read_to_string(&dir)
             .unwrap()
             .replace("block", "allow");
