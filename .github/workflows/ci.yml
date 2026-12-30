@@ -1,0 +1,29 @@
+name: CI
+
+on:
+  push:
+    branches: [main, feat/v2-rust-guard]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust-core:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Lint workspace (locked)
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Run Rust unit and property tests (locked)
+        run: cargo test --locked --workspace
+      - name: Build release binary (locked)
+        run: cargo build --locked --release -p phalanx-cli
+      - name: Run audit regression gate (A1-A18 + fail-closed checks)
+        run: python3 tests/regressions/ci_gate.py

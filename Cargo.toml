@@ -1,0 +1,25 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/phalanx-norm",
+    "crates/phalanx-guard",
+    "crates/phalanx-signals",
+    "crates/phalanx-cli",
+]
+
+[workspace.package]
+version = "2.0.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+unicode-normalization = "0.1"
+html-escape = "0.3.1"
+aho-corasick = "1"
+regex = "1"
+base64 = "0.22"
+proptest = "1"
+sha2 = "0.10"
+url = "2.5.9"

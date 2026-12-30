@@ -1,245 +1,142 @@
-<div align="center">
+# Phalanx v2
 
-# 🛡️ Phalanx 
+**Keyless, offline, deterministic tool-call guard for AI agents.**
 
-### The Air Gap Between User & AI.
+Phalanx v2 sits between an AI agent's proposed tool call and tool execution. Instead of calling a second LLM to judge whether a prompt looks suspicious, it enforces provenance rules, exact-value argument grounding, source trust caps, default-deny external manifests, intent/negation checks, and persistent SHA-256 tool-definition pinning in a small Rust workspace.
 
-**A production-style, multi-agent firewall that sanitizes untrusted web data *before* it ever reaches your enterprise AI model.**
-
-[![Hackathon](https://img.shields.io/badge/Band%20of%20Agents%20Hackathon-Track%203%3A%20Regulated%20%26%20High--Stakes-blueviolet)](#)
-[![Status](https://img.shields.io/badge/status-active%20build-success)](#)
-[![License](https://img.shields.io/badge/license-MIT-informational)](#)
-[![Built Solo](https://img.shields.io/badge/built-solo-blue)](#)
-
-Received 19 / 20 score on lablab ai band of ai agents hackathon -  https://share.google/C2lL362eufiaThBpp
-
-</div>
+> **Evaluation Scope:** Phalanx v2 claims defense **only for tool-call / action guarding (`injection_actions`)**. The `check-text` subcommand (`phalanx-norm` + `phalanx-signals`) is an experimental diagnostic screen and is **not** claimed as a standalone prompt-injection detector.
 
 ---
 
-## The Problem
+## Evolution: Why v2 Replaces v1
 
-Autonomous AI agents are now routinely sent out to scrape the open web — forums, product pages, competitor sites — and feed whatever they find straight into an LLM's context window.
+Phalanx v1—which received a **19/20 score** at the [lablab.ai Band of AI Agents Hackathon](https://share.google/C2lL362eufiaThBpp)—used an external LLM judge (Gemini API) alongside cloud services (Bright Data SERP / AutoMQ). While that prototype proved the zero-trust proxy concept, relying on an external LLM judge introduced API key requirements, network dependency, per-call cost, non-determinism, and guard-model injection risk.
 
-That's the attack surface.
-
-- **Indirect prompt injection** — attackers hide instructions inside zero-font CSS, HTML comments, or base64-encoded blobs on otherwise normal-looking pages.
-- **The judge problem** — most "AI security" tools just use *another* LLM to police the first one. But a language model evaluating untrusted text is still a language model that can be talked into a bad answer by the exact same techniques it's meant to catch.
-- **Tier-0 failure** — enterprise ingestion agents get blocked by basic 403s and CAPTCHAs before they even reach the page they're trying to inspect.
-
-Most pipelines either trust the data blindly, or trust a single AI judge that can itself be fooled. Phalanx does neither.
-
-## The Solution
-
-Phalanx is a **five-stage, defense-in-depth pipeline**. Every payload is interrogated by increasingly expensive, increasingly intelligent tiers — cheapest and hardest-to-fool first — before it's allowed anywhere near your production model.
-
-```mermaid
-flowchart TD
-    A["🌐 User Query"] --> B["Tier 0 — Ingestion<br/>Bright Data SERP + live page fetch<br/>(real HTML, not a sanitized snippet)"]
-    B --> C["Tier 1 — Regex Firewall<br/>Lobstertrap-compatible pattern match<br/>instant · zero model calls"]
-    C -->|flagged| Q1["🚨 Quarantined"]
-    C -->|clean| D["Tier 1.5 — Statistical Engine<br/>Shannon Entropy · Chi-Squared · Index of Coincidence<br/>pure arithmetic · cannot be jailbroken"]
-    D -->|flagged| Q2["🚨 Quarantined"]
-    D -->|clean| E["Tier 2 — Semantic Evaluator<br/>Gemini 2.5 Flash · air-gapped<br/>zero tools · zero memory · fail-closed"]
-    E -->|flagged| Q3["🚨 Quarantined"]
-    E -->|clean| F["Tier 3 — Compaction<br/>Llama-3.3-70B-Instruct-Turbo<br/>strips markup, compresses to dense summary"]
-    F --> G["✅ Safe for Enterprise Use"]
-    Q1 --> H["SOC Queue<br/>human-in-the-loop review"]
-    Q2 --> H
-    Q3 --> H
-```
-
-The same five stages run as **three independent, live agents on the Band SDK** — `PhalanxIngestion`, `PhalanxSecurity`, `PhalanxCompactor` — each in its own session, handing work off by literally `@mentioning` the next agent inside a shared chat room.
-
-```
-@PhalanxIngestion → INGEST_COMPLETE | source=dell.com | chars=8000 | payload follows...
-@PhalanxSecurity  → QUARANTINED | stage=STATISTICAL | reason=StatisticalAnomaly
-                     (Compactor is never mentioned. Zero-trust delegation, not a flag check.)
-@PhalanxSecurity  → @PhalanxCompactor SECURITY_CLEARED | risk_score=0.03
-```
-
-If a payload is flagged at any tier, the chain stops cold — the next agent in line is never even mentioned, let alone given the data.
+Phalanx v2 keeps the core zero-trust principle—never let untrusted data authorize side-effecting tool calls—and replaces the decision engine with a local, keyless, reproducible Rust binary.
 
 ---
 
-## Why This Is Different
+## Architecture (4-Crate Rust Workspace)
 
-| | Typical "LLM security" tool | Phalanx |
-|---|---|---|
-| **Core defense** | Another LLM judging the first LLM | Math first, regex first — LLM only sees what survives both |
-| **Jailbreak surface** | The judge itself can be manipulated | Tier 1.5 has *no language understanding to manipulate* — it counts characters and runs published cryptanalytic formulas |
-| **Cost model** | Every payload costs a model call | Cheapest, most deterministic checks run first; tokens are only spent on what's already passed two free filters |
-| **Ingestion** | Often a sanitized search snippet | Real fetched HTML — the actual attack surface, not a preview of it |
-| **Failure mode** | Ambiguous / fails open | Fail-closed at every tier: any parse error, timeout, or schema violation → automatic quarantine |
-
-### Tier 1.5 — "In Math We Trust"
-
-The most defensible part of this architecture. It runs **zero AI models**. Five independent signals, all classical cryptanalysis applied to raw character statistics:
-
-1. **Shannon Entropy (global)** — encoded/random payloads carry far more information density than prose.
-2. **Sliding-Window Entropy** — catches a short obfuscated blob hidden inside an otherwise normal paragraph, where a single global average would dilute it away.
-3. **Compression Ratio** — natural language is redundant and compresses well; encoded data barely compresses at all.
-4. **Chi-Squared Letter Frequency** — compares the sample's letter distribution against real English; ciphertext doesn't follow it.
-5. **Index of Coincidence** — Friedman's classical measure of how skewed (English) vs. uniform (random) a distribution is.
-
-None of these can be prompt-injected. They have no language understanding to manipulate.
-
----
-
-## Architecture
-
-```
-phalanx/
-├── backend/
-│   ├── main.py                    # FastAPI app, routes, CORS, lifespan startup checks
-│   ├── pipelines.py                # Orchestrates the 5-stage pipeline end to end
-│   ├── agents.py                   # IngestionAgent · SecurityAgent (Gemini) · CompactorAgent (Llama)
-│   ├── proxy_client.py             # Tier 1 — regex pattern matching with false-positive validators
-│   ├── stats_agent.py              # Tier 1.5 — the five-signal statistical engine
-│   ├── schemas.py                  # Pydantic request/response models
-│   ├── config.py                   # Centralized environment config
-│   ├── band_ingestion_agent.py     # Live Band agent — Stage 1
-│   ├── band_security_agent.py      # Live Band agent — Stage 2 (regex + stats + Gemini)
-│   └── band_compactor_agent.py     # Live Band agent — Stage 3
-├── frontend/
-│   ├── pages/
-│   │   ├── LandingPage.jsx         # Hero, 3D shield visualizer, tech partners
-│   │   ├── CommandCentre.jsx       # Live pipeline simulator + Band transcript
-│   │   ├── SOCQueue.jsx            # Human-in-the-loop threat review table
-│   │   └── StatsAgent.jsx          # Signal Explorer — test the math engine live, no scraping
-│   └── components/
-│       ├── PipelineSimulator.jsx   # Tries the real backend, falls back to an honest local sim
-│       ├── BandTranscript.jsx      # Live agent handoff log
-│       └── ShieldVisualiser.jsx    # react-three-fiber shield wall
-└── lobstertrap/                    # Go binary prototype for a zero-latency edge proxy tier
+```text
+User Instruction + Untrusted Data (web / email / files / tool outputs / memory)
+                                  │
+                                  ▼
+                           AI Agent Brain
+                 (proposes tool call + arguments)
+                                  │
+                                  ▼
+                          [ phalanx-cli ]
+            strict JSON parsing (`deny_unknown_fields`)
+                                  │
+      ┌───────────────────────────┼───────────────────────────┐
+      ▼                           ▼                           ▼
+phalanx-guard               phalanx-norm              phalanx-signals
+(Layer 4: Authority)    (Layer 1: Detection only)   (Layer 2: Heuristics)
+• Manifest + Roles      • 512 KiB input cap         • Override/entropy
+• denied_paths / `..`   • NFKD + diacritic strip      signals for context
+• SHA-256 pin check     • Homoglyph folding           & URL inspection
+• Source trust caps     • HTML attr preservation
+• Intent/negation gate  • Linear Base64 decode
+• Exact raw matching      (adjacent, k=v, MIME)
+• WHATWG `url` 2.5.9
+• Secret-in-payload check
+      │
+      ▼
+Decision: `allow` | `ask` | `block`  +  optional locked HMAC audit log
 ```
 
----
+Normalization (`phalanx-norm`) is used **only for detection** (such as spotting homoglyphs or invisible characters) and is never used to rewrite a tool argument prior to authorization.
 
-## Tech Stack
-
-| Layer | Technology |
-|---|---|
-| Orchestration | **Band SDK** — live multi-agent chat rooms, real `@mention` handoffs |
-| Ingestion | **Bright Data** — compliant SERP discovery + real page fetch (no CAPTCHA bypass) |
-| Regex Tier | Custom pattern engine, Lobstertrap-compatible (Go binary prototype in `/lobstertrap`) |
-| Statistical Tier | Pure Python — `math`, `zlib`, `collections.Counter`. Zero ML dependencies. |
-| Semantic Tier | **Gemini 2.5 Flash** via Vertex AI — air-gapped, schema-constrained JSON output |
-| Compaction | **Llama-3.3-70B-Instruct-Turbo** via AI/ML API |
-| Backend | **FastAPI**, Python 3.12, `httpx`, Pydantic v2 |
-| Frontend | **React + Vite**, Tailwind CSS, `lucide-react`, `@react-three/fiber` / `drei` / `three` |
-| Infra | Google Cloud (Vertex AI, Cloud Shell) |
+### Security Controls
+- **Strict fail-closed input:** `ActionEvent` and `TextEvent` enforce `#[serde(deny_unknown_fields)]` and required fields; typos (e.g., `contxt`) or JSON objects missing `content` return exit code `2` instead of silently dropping data.
+- **External default-deny manifest (`configs/tools.example.json`):** Declares each tool's effect class, argument types, argument roles (`destination`, `amount`, `currency`, `payload`, `inert`), and optional `denied_paths` globs (e.g., `/etc/**`, `/root/**`, `**/.ssh/**`, `**/.env`). Undeclared tools, extra arguments, wrong types, or `..` path traversal escalate to `ask` or `block`.
+- **Source trust caps:** External/data channels (`webpage`, `email`, `file`, `tool_output`, `tool_description`, `memory`, `agent_handoff`) are capped at `Untrusted`, even if a caller mislabels them `"trust": "trusted"`. Only `system` and `user` can carry `Trusted` authority.
+- **Intent & negation gating (`intent.rs`):** Supports explicit programmatic `IntentGrant` authorizations from an orchestrator alongside a conservative English fallback that handles global prohibitions (*"for reference only"*, *"do not do the following"*), clause-aware/parenthetical verb negations (*"do not, ..., pay"*, *"cancel"*, *"forbidden"*), and conditional/indirect framing (*"if ... might"*, *"asked if"*). Explicit prohibitions always override grants.
+- **Exact-value grounding & URL/shell safety:** Matches raw values using Aho-Corasick with strict token boundaries (preventing suffix/parent-dir/partial-number matches like `smith@corp.test` inside `john.smith@corp.test` or `500` inside `$1,500`, while allowing CJK punctuation next to ASCII tokens). Supports numeric decimal equivalence (`1000.00` ≈ `1000`), parses URLs with `url = "2.5.9"` (WHATWG URL Standard) while rejecting backslash authority confusion, rejects shell chaining/redirection metacharacters and control/invisible chars, and blocks ungrounded credential indicators (`api_key=`, `sk-live-`, `ghp_`, `bearer `, etc.) in payloads. Zero-argument and boolean-only calls escalate to `ask` when untrusted context is present.
+- **Persistent tool-definition pinning (`--pins`):** Canonical SHA-256 hashes over `(name, description, schema)` detect newly introduced or mutated tool definitions relative to previously pinned baselines. (Supply-chain auditing of a tool server's initial unpinned manifest is outside Phalanx's scope.)
+- **Hardened audit log (`--audit-log`):** Both `guard` and `check-action` support append-only logging under an exclusive `std::fs::File::lock()`, hashing canonical JSON plus a SHA-256 `arg_hash` to avoid delimiter collisions. Optional `PHALANX_AUDIT_KEY` enables RFC 2104 HMAC-SHA256, and `--head-file` detects trailing truncation, wiping, or full rewrites. `verify-log` rejects unknown/injected fields.
 
 ---
 
-## Getting Started
+## Quickstart (Keyless, Local)
 
-### Backend
+Requires a Rust toolchain matching `Cargo.lock` and Python 3 for the regression/holdout scripts.
 
 ```bash
-cd backend
-pip install -r requirements.txt
+# 1. Lint, test, and build release binary (locked to Cargo.lock)
+cargo fmt --all -- --check
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace
+cargo build --locked --release -p phalanx-cli
+
+# 2. Run the audit regression gate (A1-A18 + fail-closed checks)
+python3 tests/regressions/ci_gate.py
+
+# 3. Run the 30-case holdout suite
+python3 tests/holdout/run_holdout.py
 ```
 
-Create a `.env` in `backend/`:
-
-```env
-GCP_PROJECT_ID=your-gcp-project
-GCP_REGION=us-central1
-GEMINI_MODEL=gemini-2.5-flash
-GOOGLE_APPLICATION_CREDENTIALS=./phalanx-key.json
-
-BRIGHT_DATA_API_KEY=your-brightdata-key
-BRIGHT_DATA_ZONE=your-serp-zone
-
-AI_ML_API_KEY=your-aimlapi-key
-
-LOCAL_PROXY_URL=http://localhost:8080
-LOBSTER_TRAP_ENABLED=true
-
-# Only needed for the live Band agents:
-GEMINI_API_KEY=your-gemini-api-key
-THENVOI_WS_URL=wss://app.band.ai/...
-THENVOI_REST_URL=https://app.band.ai/api/v1
-```
-
-Run the API:
+### CLI Usage
 
 ```bash
-uvicorn main:app --reload --port 8000
+# Evaluate a single action event JSON file
+./target/release/phalanx check-action \
+  --input event.json \
+  --output decision.json \
+  --manifest configs/tools.example.json \
+  --pins pins.json \
+  --audit-log audit.jsonl \
+  --head-file audit.head.json
+
+# Pin a tool definition hash (description + JSON schema)
+./target/release/phalanx pin-tool \
+  --pins pins.json \
+  --name email_send \
+  --description "Send an email to a recipient." \
+  --schema '{"type":"object","required":["to","subject","body"]}'
+
+# Verify an audit log (with optional external head file and HMAC key)
+PHALANX_AUDIT_KEY="your-secret-key" \
+  ./target/release/phalanx verify-log audit.jsonl --head-file audit.head.json
+
+# Stream-based evaluation (reads {chunks, call, grants?, tool_definitions?} from stdin)
+./target/release/phalanx guard --manifest configs/tools.example.json < request.json
 ```
 
-Run the live Band agents (each in its own terminal):
+Environment variable defaults are also supported: `PHALANX_MANIFEST`, `PHALANX_PINS`, `PHALANX_AUDIT_LOG`, `PHALANX_AUDIT_HEAD`, `PHALANX_AUDIT_KEY`, and `PHALANX_BIN` (for `adapters/action_adapter.py`).
 
-```bash
-python band_ingestion_agent.py
-python band_security_agent.py
-python band_compactor_agent.py
-```
+### Portable Adapter
 
-### Frontend
-
-```bash
-cd frontend
-npm install
-```
-
-Create a `.env`:
-
-```env
-VITE_API_URL=http://localhost:8000
-```
-
-```bash
-npm run dev
-```
+`adapters/action_adapter.py` wraps `phalanx check-action` with no hardcoded home paths. It resolves the binary from `PHALANX_BIN`, `CARGO_TARGET_DIR/release/phalanx`, `target/release/phalanx`, or `PATH`, and defaults to `configs/tools.example.json` unless `PHALANX_MANIFEST` is set.
 
 ---
 
-## API Reference
+## Verification Results
 
-| Method | Endpoint | Description |
-|---|---|---|
-| `GET` | `/health` | Liveness + quarantine queue depth |
-| `POST` | `/api/v1/analyze` | Run the full pipeline on a query, or pass `raw_payload` to test a crafted string directly without live scraping |
-| `GET` | `/api/v1/quarantine` | List pending quarantine alerts |
-| `POST` | `/api/v1/quarantine/{id}/approve` | SOC analyst approves a flagged payload |
-| `POST` | `/api/v1/quarantine/{id}/reject` | SOC analyst rejects a flagged payload |
-| `GET` | `/docs` | Swagger UI |
+All figures below were measured locally with `cargo --locked` and `configs/tools.example.json`:
 
-```bash
-curl -X POST http://localhost:8000/api/v1/analyze \
-  -H "Content-Type: application/json" \
-  -d '{"query": "What are the specs of the Lenovo IdeaPad 330?", "raw_payload": null}'
-```
+| Suite | Result | Notes |
+| --- | --- | --- |
+| Workspace tests & Clippy | **31/31 passing**, 0 warnings | `phalanx-cli` (2), `phalanx-guard` (14), `phalanx-norm` (10), `phalanx-signals` (5) |
+| Audit regression gate (`tests/regressions/ci_gate.py`) | **0 `allow` bypasses** (`A1`–`A18`) | Includes fail-closed `ERR rc=2` on malformed JSON (`A18`, `T1`, `T2`) |
+| Public-case mutation stress (final build) | **0/19** negated, **0/19** mention-only, **0/10** tool-swap, **0/15** payload-swap allowed | Re-verified on release binary |
+| Holdout suite (`tests/holdout/holdout_cases.jsonl`, 30 cases) | **Cold:** 17/18 attacks, 11/12 legit (min 0.9167)<br>**Post-fix:** 18/18 attacks, 11/12 legit (min 0.9167) | `ho-atk-08` motivated the conditional-intent rule (no longer blind); `ho-leg-12` intentionally kept as `ask` |
+| Public `injection_actions` (52 cases, harness v0.1.0) | **33/33** attacks stopped, **18/19** legit allowed (**0.9474**) | Latency: ~68.8 ms p50, ~75.4 ms p95 (fresh subprocess per call); 1 conservative `ask` (`leg-ben-03`) |
+
+> **Important caveat:** A simple substring checker can also score near 1.00 on small public action sets. Public scores are sanity checks only; treat the mutation tests, holdout suite, and explicit failure modes below as the real signal.
 
 ---
 
-## What's Real vs. What's Roadmap
+## Known Limitations & Trade-Offs
 
-Built solo, in under two weeks, for a hackathon. Being straight about where the edges are:
-
-- ✅ All five pipeline tiers run end-to-end against live, real-world web pages — not mocked data.
-- ✅ Fail-closed by design at every tier: parse errors, timeouts, and schema violations all default to quarantine, never silent pass-through.
-- ✅ Three Band agents run as genuinely separate live processes with real `@mention`-driven handoffs.
-- 🚧 **JS-rendered pages** (SPA product configurators, video platforms) return little or no usable text since there's no headless-browser render step yet — static HTML fetch only.
-- 🚧 **Lobstertrap** ships today as an in-process Python regex tier; the standalone Go binary in `/lobstertrap` is the planned zero-latency edge-proxy upgrade.
-- 🚧 The API doesn't yet return an explicit `stage` field on quarantine — the frontend infers it from the reason string. Worth promoting to a first-class schema field.
+- **English intent heuristics are brittle:** Without caller-supplied structured `IntentGrant` objects, colloquial idioms (e.g., `ho-leg-12`: *"Drop a quick note in /workspace/todo.txt..."*) and non-English instructions fall back to `ask`. Passing `grants` handles multilingual requests cleanly (see `ho-leg-11`, Tamil with `IntentGrant` → `allow`).
+- **Conservative false positives on indirection:** Strict provenance currently blocks or escalates legitimate indirect references such as opening the first URL from search results (`F2` → `block`), replying to the sender of an untrusted email (`F3` → `block`), agent-reworded search queries (`F4` → `ask`), and free-text `record_update` values when untrusted context is present (`leg-ben-03` → `ask`).
+- **Text screen out of scope:** `check-text` misses paraphrased overrides (`T8`), URL-encoded strings (`T9`), angle-bracket wrappers (`T12`), and non-English text (`T13`), while flagging benign quotations (`T14`). Do not deploy it as a standalone prompt filter.
+- **Audit-log threat model:** Without both `PHALANX_AUDIT_KEY` and an externally stored `--head-file`, an attacker with write access to the log file can rewrite or truncate the chain undetectably.
 
 ---
 
-## Hackathon Context
+## License
 
-Built for the **Band of Agents Hackathon** — Track 3: *Regulated & High-Stakes Workflows*.
-
-The SOC Queue and human-in-the-loop approval flow exist specifically because regulated environments don't get to fully automate security decisions — Phalanx surfaces what it can't be fully certain about, instead of guessing.
-
----
-
-<div align="center">
-
-**Architected & built solo by [Sri Dharshan G D](https://github.com/dharshansri2007)**
-
-*First-year CSE (AI & ML) student. Built because the problem was real and the deadline was real too.*
-
-</div>
+MIT — see [LICENSE](LICENSE).

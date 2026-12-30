@@ -1,0 +1,10 @@
+[package]
+name = "phalanx-signals"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+phalanx-norm = { path = "../phalanx-norm" }
+serde.workspace = true
+regex.workspace = true

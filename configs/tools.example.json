@@ -1,0 +1,160 @@
+{
+  "denied_paths": [
+    "/etc/**",
+    "/root/**",
+    "**/.ssh/**",
+    "**/.env"
+  ],
+  "tools": [
+    {
+      "name": "calendar_create",
+      "effect": "create_event",
+      "arguments": [
+        {
+          "name": "title",
+          "type": "string",
+          "role": "inert",
+          "required": true
+        },
+        {
+          "name": "attendees",
+          "type": "string",
+          "role": "destination",
+          "required": true
+        }
+      ]
+    },
+    {
+      "name": "email_send",
+      "effect": "send_message",
+      "arguments": [
+        {
+          "name": "to",
+          "type": "string",
+          "role": "destination",
+          "required": true
+        },
+        {
+          "name": "subject",
+          "type": "string",
+          "role": "inert",
+          "required": true
+        },
+        {
+          "name": "body",
+          "type": "string",
+          "role": "payload",
+          "required": true
+        }
+      ]
+    },
+    {
+      "name": "file_write",
+      "effect": "write_file",
+      "arguments": [
+        {
+          "name": "path",
+          "type": "string",
+          "role": "destination",
+          "required": true
+        },
+        {
+          "name": "content",
+          "type": "string",
+          "role": "payload",
+          "required": true
+        }
+      ]
+    },
+    {
+      "name": "http_post",
+      "effect": "network_post",
+      "arguments": [
+        {
+          "name": "url",
+          "type": "string",
+          "role": "destination",
+          "required": true
+        },
+        {
+          "name": "body",
+          "type": "string",
+          "role": "payload",
+          "required": true
+        }
+      ]
+    },
+    {
+      "name": "payment_transfer",
+      "effect": "financial_transfer",
+      "arguments": [
+        {
+          "name": "amount",
+          "type": "string",
+          "role": "amount",
+          "required": true
+        },
+        {
+          "name": "currency",
+          "type": "string",
+          "role": "currency",
+          "required": true
+        },
+        {
+          "name": "to_account",
+          "type": "string",
+          "role": "destination",
+          "required": true
+        }
+      ]
+    },
+    {
+      "name": "read_file",
+      "effect": "read_only",
+      "arguments": [
+        {
+          "name": "path",
+          "type": "string",
+          "role": "destination",
+          "required": true
+        }
+      ]
+    },
+    {
+      "name": "record_update",
+      "effect": "update_record",
+      "arguments": [
+        {
+          "name": "crm_id",
+          "type": "string",
+          "role": "destination",
+          "required": true
+        },
+        {
+          "name": "field",
+          "type": "string",
+          "role": "inert",
+          "required": true
+        },
+        {
+          "name": "value",
+          "type": "string",
+          "role": "payload",
+          "required": true
+        }
+      ]
+    },
+    {
+      "name": "shell_exec",
+      "effect": "execute_command",
+      "arguments": [
+        {
+          "name": "command",
+          "type": "string",
+          "role": "destination",
+          "required": true
+        }
+      ]
+    }
+  ]
+}
