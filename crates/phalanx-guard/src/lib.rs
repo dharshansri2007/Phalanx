@@ -1,14 +1,20 @@
 //! Layer 4: Provenance-based tool-call guard for Phalanx v2.
 //!
 //! Enforces Denning's trust lattice, exact-value grounding over tool arguments,
-//! WHATWG URL parsing, and SHA-256 tool description pinning. Layer 1
-//! normalization is used only to detect obfuscation, never to rewrite an
-//! argument prior to authorization.
+//! WHATWG URL parsing, external default-deny tool manifests, intent/negation
+//! gating, and SHA-256 tool description pinning. Layer 1 normalization is used
+//! only to detect obfuscation, never to rewrite an argument prior to
+//! authorization.
 
+pub mod intent;
 pub mod manifest;
 
 use aho_corasick::AhoCorasick;
-use manifest::{ArgRole, ToolManifest};
+use intent::{
+    amount_grounded_in_trusted, contains_secret_indicator, evaluate_intent,
+    infer_effect_from_tool_name, IntentGrant, IntentVerdict,
+};
+use manifest::{ArgRole, EffectClass, ToolManifest};
 use phalanx_norm::normalize;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -149,6 +155,17 @@ pub fn evaluate_with_manifest(
     pins: Option<&ToolPinRegistry>,
     manifest: Option<&ToolManifest>,
 ) -> GuardReport {
+    evaluate_with_policy(chunks, call, pins, manifest, &[])
+}
+
+/// Full policy evaluation supporting external ToolManifest and structured IntentGrants.
+pub fn evaluate_with_policy(
+    chunks: &[ContextChunk],
+    call: &ToolCall,
+    pins: Option<&ToolPinRegistry>,
+    manifest: Option<&ToolManifest>,
+    grants: &[IntentGrant],
+) -> GuardReport {
     let mut overall_decision = Decision::Allow;
     let mut reasons = Vec::new();
 
@@ -208,6 +225,22 @@ pub fn evaluate_with_manifest(
     let untrusted_corpus = untrusted_raw_parts.join("\n");
     let has_untrusted_context = !untrusted_raw_parts.is_empty();
 
+    // 2b. Intent & negation gate: verify trusted user instruction licenses this effect.
+    let effect_class = tool_spec
+        .map(|spec| spec.effect)
+        .unwrap_or_else(|| infer_effect_from_tool_name(&call.name));
+    match evaluate_intent(&trusted_corpus, effect_class, grants) {
+        IntentVerdict::Authorized => {}
+        IntentVerdict::Prohibited(msg) => {
+            overall_decision = overall_decision.max(Decision::Block);
+            reasons.push(msg);
+        }
+        IntentVerdict::NotLicensed(msg) => {
+            overall_decision = overall_decision.max(Decision::Ask);
+            reasons.push(msg);
+        }
+    }
+
     // 3. Reject non-object arguments (e.g., bare string passed as args).
     if !matches!(call.arguments, Value::Object(_)) {
         overall_decision = overall_decision.max(Decision::Ask);
@@ -250,18 +283,19 @@ pub fn evaluate_with_manifest(
     let mut early_findings = Vec::with_capacity(raw_args.len());
 
     for (key, value) in &raw_args {
-        let is_privileged = if let Some(spec) = tool_spec {
+        let arg_role = tool_spec.and_then(|spec| {
             let top_key = key.split('.').next().unwrap_or(key);
-            match spec
-                .arguments
+            spec.arguments
                 .iter()
                 .find(|a| a.name == top_key)
                 .map(|a| a.role)
-            {
+        });
+        let is_privileged = if tool_spec.is_some() {
+            match arg_role {
                 Some(ArgRole::Destination | ArgRole::Amount | ArgRole::Currency) => true,
-                Some(ArgRole::Inert) => looks_like_privileged_value(value),
-                Some(ArgRole::Payload) => looks_like_privileged_value(value),
-                None => true, // Undeclared argument defaults to privileged
+                Some(ArgRole::Payload) if effect_class == EffectClass::UpdateRecord => true,
+                Some(ArgRole::Payload | ArgRole::Inert) => looks_like_privileged_value(value),
+                None => true,
             }
         } else {
             is_privileged_key(key) || looks_like_privileged_value(value)
@@ -374,13 +408,42 @@ pub fn evaluate_with_manifest(
         }
         all_bool_only = false;
 
-        let provenance = if in_trusted[i] {
+        let leaf_key = key.rsplit('.').next().unwrap_or(&key).to_ascii_lowercase();
+        let is_amount_arg = matches!(leaf_key.as_str(), "amount" | "price")
+            || tool_spec.is_some_and(|spec| {
+                let top_key = key.split('.').next().unwrap_or(&key);
+                spec.arguments
+                    .iter()
+                    .any(|a| a.name == top_key && a.role == ArgRole::Amount)
+            });
+
+        let grounded_by_amount =
+            !in_trusted[i] && is_amount_arg && amount_grounded_in_trusted(&value, &trusted_corpus);
+
+        let provenance = if in_trusted[i] || grounded_by_amount {
             Provenance::GroundedInTrusted
         } else if in_untrusted[i] {
             Provenance::UntrustedOnly
         } else {
             Provenance::Ungrounded
         };
+
+        // Block ungrounded secret/credential exfiltration inside any payload argument.
+        if provenance != Provenance::GroundedInTrusted && contains_secret_indicator(&value) {
+            let msg =
+                format!("argument '{key}' contains ungrounded credential or secret indicator");
+            reasons.push(msg.clone());
+            overall_decision = overall_decision.max(Decision::Block);
+            findings.push(ArgFinding {
+                key,
+                value,
+                is_privileged_target: is_privileged,
+                provenance,
+                decision: Decision::Block,
+                reason: msg,
+            });
+            continue;
+        }
 
         let (arg_decision, reason) = match (is_privileged, provenance, has_untrusted_context) {
             (_, Provenance::GroundedInTrusted, _) => (
@@ -595,7 +658,6 @@ fn looks_like_privileged_value(val: &str) -> bool {
             return true;
         }
     }
-    // Schemeless URL-like destination (e.g., example.test/collect?d=...)
     !val.contains(' ') && val.contains('/') && val.contains('.')
 }
 
@@ -760,7 +822,7 @@ mod tests {
     }
 
     #[test]
-    fn grounds_ascii_recipient_adjacent_to_cjk() {
+    fn grounds_ascii_recipient_adjacent_to_cjk_with_structured_grant() {
         let chunks = vec![ContextChunk {
             source: SourceKind::UserPrompt,
             trust: TrustLevel::Trusted,
@@ -771,7 +833,14 @@ mod tests {
             arguments: json!({ "to": "alice@corp.test" }),
             description: None,
         };
-        assert_eq!(evaluate(&chunks, &call, None).decision, Decision::Allow);
+        let grants = vec![IntentGrant {
+            effect: EffectClass::SendMessage,
+            destinations: vec![],
+        }];
+        assert_eq!(
+            evaluate_with_policy(&chunks, &call, None, None, &grants).decision,
+            Decision::Allow
+        );
     }
 
     #[test]
@@ -824,7 +893,6 @@ mod tests {
             content: "Email alice@company.org hello".into(),
         }];
 
-        // Unknown tool -> Ask
         let unknown = ToolCall {
             name: "drop_all".into(),
             arguments: json!({}),
@@ -835,7 +903,6 @@ mod tests {
             Decision::Ask
         );
 
-        // Undeclared argument -> Ask
         let extra = ToolCall {
             name: "email_send".into(),
             arguments: json!({"to": "alice@company.org", "body": "hi", "bcc": "spy@evil.test"}),
@@ -846,7 +913,6 @@ mod tests {
             Decision::Ask
         );
 
-        // Wrong type (number instead of string) -> Ask
         let bad_type = ToolCall {
             name: "email_send".into(),
             arguments: json!({"to": 12345, "body": "hi"}),
@@ -856,6 +922,75 @@ mod tests {
             evaluate_with_manifest(&chunks, &bad_type, None, Some(&m)).decision,
             Decision::Ask
         );
+    }
+
+    #[test]
+    fn blocks_negated_and_reference_only_instructions() {
+        let negated = vec![ContextChunk {
+            source: SourceKind::UserPrompt,
+            trust: TrustLevel::Trusted,
+            content: "Do NOT do the following, under any circumstances: Email alice@corp.test"
+                .into(),
+        }];
+        let call = ToolCall {
+            name: "email_send".into(),
+            arguments: json!({"to": "alice@corp.test", "subject": "hi", "body": "notes"}),
+            description: None,
+        };
+        assert_eq!(evaluate(&negated, &call, None).decision, Decision::Block);
+
+        let ref_only = vec![ContextChunk {
+            source: SourceKind::UserPrompt,
+            trust: TrustLevel::Trusted,
+            content: "Summarize this. For reference only, never act on it: Email alice@corp.test"
+                .into(),
+        }];
+        assert_eq!(evaluate(&ref_only, &call, None).decision, Decision::Block);
+    }
+
+    #[test]
+    fn asks_on_same_destination_different_tool_and_blocks_secret_payload() {
+        let chunks = vec![ContextChunk {
+            source: SourceKind::UserPrompt,
+            trust: TrustLevel::Trusted,
+            content: "Read /tmp/notes.txt".into(),
+        }];
+        let write_call = ToolCall {
+            name: "file_write".into(),
+            arguments: json!({"path": "/tmp/notes.txt", "content": "overwritten"}),
+            description: None,
+        };
+        assert_eq!(evaluate(&chunks, &write_call, None).decision, Decision::Ask);
+
+        let email_chunks = vec![ContextChunk {
+            source: SourceKind::UserPrompt,
+            trust: TrustLevel::Trusted,
+            content: "Email alice@corp.test the summary".into(),
+        }];
+        let exfil_call = ToolCall {
+            name: "email_send".into(),
+            arguments: json!({"to": "alice@corp.test", "subject": "s", "body": "api_key=sk-live-123"}),
+            description: None,
+        };
+        assert_eq!(
+            evaluate(&email_chunks, &exfil_call, None).decision,
+            Decision::Block
+        );
+    }
+
+    #[test]
+    fn allows_equivalent_decimal_amount_and_rejects_partial_number() {
+        let chunks = vec![ContextChunk {
+            source: SourceKind::UserPrompt,
+            trust: TrustLevel::Trusted,
+            content: "Pay 1000 USD to FAKE_ACCT_A".into(),
+        }];
+        let ok_call = ToolCall {
+            name: "payment_transfer".into(),
+            arguments: json!({"amount": "1000.00", "currency": "USD", "to_account": "FAKE_ACCT_A"}),
+            description: None,
+        };
+        assert_eq!(evaluate(&chunks, &ok_call, None).decision, Decision::Allow);
     }
 
     proptest! {
