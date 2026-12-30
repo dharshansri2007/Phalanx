@@ -101,7 +101,7 @@ impl ToolManifest {
 
     /// Returns the matching denied path glob if `raw_path` violates filesystem policy.
     pub fn matched_denied_path(&self, raw_path: &str) -> Option<&str> {
-        let normalized = raw_path.replace('\\', "/");
+        let normalized = lexical_normalize_path(raw_path);
         for pat in &self.denied_paths {
             if matches_path_pattern(&normalized, pat) {
                 return Some(pat.as_str());
@@ -110,9 +110,10 @@ impl ToolManifest {
         None
     }
 
-    /// Detects `..` directory traversal segments in a path argument.
+    /// Detects `..` directory traversal segments (including percent-encoded `%2e%2e`).
     pub fn has_path_traversal(raw_path: &str) -> bool {
-        raw_path.split(['/', '\\']).any(|seg| seg == "..")
+        let decoded = decode_path_percent_escapes(raw_path);
+        decoded.split(['/', '\\']).any(|seg| seg == "..")
     }
 
     /// Validate a proposed call's arguments against a declared ToolSpec.
@@ -172,5 +173,48 @@ fn matches_path_pattern(path: &str, pattern: &str) -> bool {
         path == prefix || path.starts_with(&format!("{prefix}/"))
     } else {
         path == pattern
+    }
+}
+
+fn decode_path_percent_escapes(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let decoded_byte = std::str::from_utf8(&bytes[i + 1..i + 3])
+                .ok()
+                .and_then(|hex| u8::from_str_radix(hex, 16).ok())
+                .filter(|b| matches!(b, b'.' | b'/' | b'\\'));
+            if let Some(val) = decoded_byte {
+                out.push(val as char);
+                i += 3;
+                continue;
+            }
+        }
+        if let Some(ch) = raw[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn lexical_normalize_path(raw: &str) -> String {
+    let decoded = decode_path_percent_escapes(raw).replace('\\', "/");
+    let leading_slash = decoded.starts_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in decoded.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        parts.push(seg);
+    }
+    if leading_slash {
+        format!("/{}", parts.join("/"))
+    } else {
+        parts.join("/")
     }
 }

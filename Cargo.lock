@@ -403,7 +403,7 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
 name = "phalanx-cli"
-version = "2.0.0-alpha.1"
+version = "2.0.0"
 dependencies = [
  "phalanx-guard",
  "phalanx-norm",
@@ -415,7 +415,7 @@ dependencies = [
 
 [[package]]
 name = "phalanx-guard"
-version = "2.0.0-alpha.1"
+version = "2.0.0"
 dependencies = [
  "aho-corasick",
  "phalanx-norm",
@@ -428,7 +428,7 @@ dependencies = [
 
 [[package]]
 name = "phalanx-norm"
-version = "2.0.0-alpha.1"
+version = "2.0.0"
 dependencies = [
  "base64",
  "html-escape",
@@ -440,7 +440,7 @@ dependencies = [
 
 [[package]]
 name = "phalanx-signals"
-version = "2.0.0-alpha.1"
+version = "2.0.0"
 dependencies = [
  "phalanx-norm",
  "regex",

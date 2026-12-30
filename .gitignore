@@ -3,3 +3,4 @@
 *.pyc
 .venv/
 *.jsonl
+!tests/holdout/*.jsonl

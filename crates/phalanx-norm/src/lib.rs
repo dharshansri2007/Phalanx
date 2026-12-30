@@ -385,6 +385,53 @@ fn try_decode_base64_utf8(token: &str) -> Option<String> {
     Some(collapse_whitespace(&text))
 }
 
+/// Decode candidate Base64 tokens (len >= 16) to printable UTF-8 without prose
+/// heuristics, used for detecting Base64-smuggled credentials/secrets.
+pub fn decode_base64_tokens_raw(input: &str) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if !is_b64_byte(bytes[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && is_b64_byte(bytes[i]) {
+            i += 1;
+        }
+        let raw_token = &input[start..i];
+        let trimmed = raw_token.trim_end_matches('=');
+        let candidate = if let Some(eq_idx) = trimmed.rfind('=') {
+            &raw_token[eq_idx + 1..]
+        } else {
+            raw_token
+        };
+        if candidate.len() < 16 || !looks_like_base64(candidate) {
+            continue;
+        }
+        let Ok(decoded_bytes) = STANDARD
+            .decode(candidate)
+            .or_else(|_| STANDARD_NO_PAD.decode(candidate))
+            .or_else(|_| URL_SAFE.decode(candidate))
+            .or_else(|_| URL_SAFE_NO_PAD.decode(candidate))
+        else {
+            continue;
+        };
+        if let Ok(text) = String::from_utf8(decoded_bytes) {
+            if text
+                .chars()
+                .all(|c| !c.is_control() || matches!(c, '\n' | '\r' | '\t'))
+                && seen.insert(text.clone())
+            {
+                out.push(text);
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
