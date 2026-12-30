@@ -274,6 +274,7 @@ dependencies = [
  "phalanx-signals",
  "serde",
  "serde_json",
+ "sha2",
 ]
 
 [[package]]
@@ -304,8 +305,9 @@ dependencies = [
 name = "phalanx-signals"
 version = "2.0.0-alpha.1"
 dependencies = [
+ "phalanx-norm",
+ "regex",
  "serde",
- "serde_json",
 ]
 
 [[package]]
