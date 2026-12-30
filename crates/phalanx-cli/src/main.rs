@@ -7,7 +7,7 @@ use phalanx_guard::{
 use phalanx_norm::{normalize, NormalizedText};
 use phalanx_signals::{analyze_text, check_urls_for_high_entropy, Signal, SignalReport};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::env;
 use std::fs::{self, File, OpenOptions};
@@ -40,13 +40,22 @@ struct GuardOutput {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct AuditRecord {
     seq: u64,
     prev_hash: String,
     tool: String,
+    arg_hash: String,
     decision: String,
     reasons: Vec<String>,
     entry_hash: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AuditHead {
+    count: u64,
+    head_hash: String,
 }
 
 // --- Strict JSON event wire structs (fail closed on typos or missing core fields) ---
@@ -139,13 +148,7 @@ fn main() -> ExitCode {
         "screen" => run_screen(),
         "guard" => run_guard(&args[1..]),
         "pin-tool" => run_pin_tool(&args[1..]),
-        "verify-log" => {
-            let Some(path) = args.get(1) else {
-                eprintln!("error: verify-log requires a file path");
-                return ExitCode::from(2);
-            };
-            run_verify_log(path)
-        }
+        "verify-log" => run_verify_log_cmd(&args[1..]),
         "check-action" => run_check_action(&args[1..]),
         "check-text" => run_check_text(&args[1..]),
         "-h" | "--help" | "help" => {
@@ -165,12 +168,12 @@ fn print_usage() {
         "phalanx v2 — keyless prompt-injection & tool-call guard\n\
          \n\
          USAGE:\n\
-           phalanx screen                                                                   Normalize & emit Layer 2 signals from stdin\n\
-           phalanx guard [--manifest <f>] [--pins <f>] [--audit-log <f>]                    Evaluate {{chunks, call}} JSON from stdin\n\
-           phalanx pin-tool --pins <f> --name <tool> --description <text> [--schema <json>] Pin a tool definition hash to disk\n\
-           phalanx verify-log <file>                                                        Verify SHA-256 hash chain of an audit log\n\
-           phalanx check-action --input <in> --output <o> [--manifest <f>] [--pins <f>]     Evaluate a tool-call event JSON file\n\
-           phalanx check-text   --input <in> --output <o>                                   Screen a text payload file"
+           phalanx screen                                                                               Normalize & emit Layer 2 signals from stdin\n\
+           phalanx guard [--manifest <f>] [--pins <f>] [--audit-log <f>] [--head-file <f>]              Evaluate {{chunks, call}} JSON from stdin\n\
+           phalanx pin-tool --pins <f> --name <tool> --description <text> [--schema <json>]             Pin a tool definition hash to disk\n\
+           phalanx verify-log <file> [--head-file <f>]                                                  Verify hash-chained audit log (and optional head/HMAC)\n\
+           phalanx check-action --input <in> --output <o> [--manifest <f>] [--pins <f>] [--audit-log <f>] [--head-file <f>]\n\
+           phalanx check-text   --input <in> --output <o>                                               Screen a text payload file"
     );
 }
 
@@ -220,6 +223,16 @@ fn load_optional_pins(args: &[String]) -> Result<Option<ToolPinRegistry>, String
         Some(p) => ToolPinRegistry::load_from_file(Path::new(&p)).map(Some),
         None => Ok(None),
     }
+}
+
+fn resolve_audit_paths(args: &[String]) -> (Option<String>, Option<String>, Option<Vec<u8>>) {
+    let log = parse_flag(args, "--audit-log").or_else(|| env::var("PHALANX_AUDIT_LOG").ok());
+    let head = parse_flag(args, "--head-file").or_else(|| env::var("PHALANX_AUDIT_HEAD").ok());
+    let key = env::var("PHALANX_AUDIT_KEY")
+        .ok()
+        .filter(|k| !k.is_empty())
+        .map(String::into_bytes);
+    (log, head, key)
 }
 
 fn run_pin_tool(args: &[String]) -> ExitCode {
@@ -292,6 +305,8 @@ fn run_check_action(args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
+
+    let (audit_log, head_file, hmac_key) = resolve_audit_paths(args);
 
     let raw = match fs::read_to_string(&in_path) {
         Ok(s) => s,
@@ -369,6 +384,22 @@ fn run_check_action(args: &[String]) -> ExitCode {
         Decision::Ask => "ask",
         Decision::Block => "block",
     };
+
+    if let Some(ref log_path) = audit_log {
+        if let Err(e) = append_audit_record(
+            Path::new(log_path),
+            head_file.as_deref().map(Path::new),
+            hmac_key.as_deref(),
+            &call.name,
+            &call.arguments,
+            decision,
+            &report.reasons,
+        ) {
+            eprintln!("audit log write error: {e}");
+            return ExitCode::FAILURE;
+        }
+    }
+
     let reason = if report.reasons.is_empty() {
         "grounded in trusted user instruction".to_string()
     } else {
@@ -501,7 +532,7 @@ fn run_guard(args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let audit_log = parse_flag(args, "--audit-log");
+    let (audit_log, head_file, hmac_key) = resolve_audit_paths(args);
 
     let raw = match read_stdin() {
         Ok(s) => s,
@@ -536,10 +567,14 @@ fn run_guard(args: &[String]) -> ExitCode {
     let url_signals = check_urls_for_high_entropy(&args_text);
 
     if let Some(ref path) = audit_log {
+        let decision = format!("{:?}", guard.decision).to_ascii_lowercase();
         if let Err(e) = append_audit_record(
             Path::new(path),
+            head_file.as_deref().map(Path::new),
+            hmac_key.as_deref(),
             &input.call.name,
-            &format!("{:?}", guard.decision).to_ascii_lowercase(),
+            &input.call.arguments,
+            &decision,
             &guard.reasons,
         ) {
             eprintln!("audit log write error: {e}");
@@ -565,79 +600,159 @@ fn run_guard(args: &[String]) -> ExitCode {
     }
 }
 
+fn to_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// RFC 2104 HMAC-SHA256 using `sha2` (zero extra crates).
+fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+    const BLOCK_SIZE: usize = 64;
+    let mut key_block = [0u8; BLOCK_SIZE];
+    if key.len() > BLOCK_SIZE {
+        let hashed = Sha256::digest(key);
+        key_block[..32].copy_from_slice(&hashed);
+    } else {
+        key_block[..key.len()].copy_from_slice(key);
+    }
+
+    let mut o_key_pad = [0x5cu8; BLOCK_SIZE];
+    let mut i_key_pad = [0x36u8; BLOCK_SIZE];
+    for ((o, i), &k) in o_key_pad
+        .iter_mut()
+        .zip(i_key_pad.iter_mut())
+        .zip(key_block.iter())
+    {
+        *o ^= k;
+        *i ^= k;
+    }
+
+    let mut inner = Sha256::new();
+    inner.update(i_key_pad);
+    inner.update(data);
+    let inner_hash = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(o_key_pad);
+    outer.update(inner_hash);
+    outer.finalize().into()
+}
+
+fn hash_json_value(val: &Value) -> String {
+    let encoded = serde_json::to_string(val).unwrap_or_default();
+    to_hex(&Sha256::digest(encoded.as_bytes()))
+}
+
 fn compute_entry_hash(
     seq: u64,
     prev_hash: &str,
     tool: &str,
+    arg_hash: &str,
     decision: &str,
     reasons: &[String],
+    hmac_key: Option<&[u8]>,
 ) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(seq.to_le_bytes());
-    hasher.update(prev_hash.as_bytes());
-    hasher.update(b"|");
-    hasher.update(tool.as_bytes());
-    hasher.update(b"|");
-    hasher.update(decision.as_bytes());
-    for r in reasons {
-        hasher.update(b"|");
-        hasher.update(r.as_bytes());
+    let payload = json!({
+        "seq": seq,
+        "prev_hash": prev_hash,
+        "tool": tool,
+        "arg_hash": arg_hash,
+        "decision": decision,
+        "reasons": reasons,
+    });
+    let encoded = serde_json::to_string(&payload).unwrap_or_default();
+    match hmac_key {
+        Some(key) => to_hex(&hmac_sha256(key, encoded.as_bytes())),
+        None => to_hex(&Sha256::digest(encoded.as_bytes())),
     }
-    hasher
-        .finalize()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
 }
 
 fn append_audit_record(
     path: &Path,
+    head_path: Option<&Path>,
+    hmac_key: Option<&[u8]>,
     tool: &str,
+    arguments: &Value,
     decision: &str,
     reasons: &[String],
 ) -> io::Result<()> {
-    let (seq, prev_hash) = if path.exists() {
-        let file = File::open(path)?;
-        let mut last: Option<AuditRecord> = None;
-        for line in BufReader::new(file).lines() {
-            let line = line?;
-            if !line.trim().is_empty() {
-                last = serde_json::from_str(&line)
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            }
+    let mut file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .append(true)
+        .open(path)?;
+    file.lock()?;
+
+    let mut last: Option<AuditRecord> = None;
+    for line in BufReader::new(&file).lines() {
+        let line = line?;
+        if !line.trim().is_empty() {
+            last = serde_json::from_str(&line)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         }
-        match last {
-            Some(rec) => (rec.seq + 1, rec.entry_hash),
-            None => (0, "0".repeat(64)),
-        }
-    } else {
-        (0, "0".repeat(64))
+    }
+
+    let (seq, prev_hash) = match last {
+        Some(rec) => (rec.seq + 1, rec.entry_hash),
+        None => (0, "0".repeat(64)),
     };
 
-    let entry_hash = compute_entry_hash(seq, &prev_hash, tool, decision, reasons);
+    let arg_hash = hash_json_value(arguments);
+    let entry_hash = compute_entry_hash(
+        seq, &prev_hash, tool, &arg_hash, decision, reasons, hmac_key,
+    );
     let record = AuditRecord {
         seq,
         prev_hash,
         tool: tool.to_string(),
+        arg_hash,
         decision: decision.to_string(),
         reasons: reasons.to_vec(),
-        entry_hash,
+        entry_hash: entry_hash.clone(),
     };
 
-    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
     writeln!(
         file,
         "{}",
         serde_json::to_string(&record).map_err(io::Error::other)?
     )?;
+    file.flush()?;
+
+    if let Some(hp) = head_path {
+        let head = AuditHead {
+            count: seq + 1,
+            head_hash: entry_hash,
+        };
+        let head_json = serde_json::to_string(&head).map_err(io::Error::other)?;
+        fs::write(hp, format!("{head_json}\n"))?;
+    }
+
+    let _ = file.unlock();
     Ok(())
 }
 
-fn run_verify_log(path: &str) -> ExitCode {
+fn run_verify_log_cmd(args: &[String]) -> ExitCode {
+    let Some(path) = args.first() else {
+        eprintln!("error: verify-log requires a file path");
+        return ExitCode::from(2);
+    };
+    let head =
+        parse_flag(&args[1..], "--head-file").or_else(|| env::var("PHALANX_AUDIT_HEAD").ok());
+    let key = env::var("PHALANX_AUDIT_KEY")
+        .ok()
+        .filter(|k| !k.is_empty())
+        .map(String::into_bytes);
+    verify_log(
+        Path::new(path),
+        head.as_deref().map(Path::new),
+        key.as_deref(),
+    )
+}
+
+fn verify_log(path: &Path, head_path: Option<&Path>, hmac_key: Option<&[u8]>) -> ExitCode {
     let file = match File::open(path) {
         Ok(f) => f,
         Err(e) => {
-            eprintln!("error opening {path}: {e}");
+            eprintln!("error opening {}: {e}", path.display());
             return ExitCode::FAILURE;
         }
     };
@@ -659,7 +774,10 @@ fn run_verify_log(path: &str) -> ExitCode {
         let rec: AuditRecord = match serde_json::from_str(&line) {
             Ok(r) => r,
             Err(e) => {
-                eprintln!("corrupt JSON at line {}: {e}", line_no + 1);
+                eprintln!(
+                    "corrupt or invalid audit record at line {}: {e}",
+                    line_no + 1
+                );
                 return ExitCode::FAILURE;
             }
         };
@@ -671,8 +789,10 @@ fn run_verify_log(path: &str) -> ExitCode {
             rec.seq,
             &rec.prev_hash,
             &rec.tool,
+            &rec.arg_hash,
             &rec.decision,
             &rec.reasons,
+            hmac_key,
         );
         if recomputed != rec.entry_hash {
             eprintln!("hash mismatch at seq {} (line {})", rec.seq, line_no + 1);
@@ -680,6 +800,30 @@ fn run_verify_log(path: &str) -> ExitCode {
         }
         expected_prev = rec.entry_hash;
         expected_seq += 1;
+    }
+
+    if let Some(hp) = head_path {
+        let raw_head = match fs::read_to_string(hp) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("error reading head file {}: {e}", hp.display());
+                return ExitCode::FAILURE;
+            }
+        };
+        let expected_head: AuditHead = match serde_json::from_str(&raw_head) {
+            Ok(h) => h,
+            Err(e) => {
+                eprintln!("corrupt head file {}: {e}", hp.display());
+                return ExitCode::FAILURE;
+            }
+        };
+        if expected_seq != expected_head.count || expected_prev != expected_head.head_hash {
+            eprintln!(
+                "head mismatch (possible truncation, wipe, or rewrite): log has {} records ({}), head expects {} ({})",
+                expected_seq, expected_prev, expected_head.count, expected_head.head_hash
+            );
+            return ExitCode::FAILURE;
+        }
     }
 
     println!("ok: verified {expected_seq} hash-chained audit record(s)");
@@ -691,22 +835,68 @@ mod tests {
     use super::*;
 
     #[test]
-    fn hash_chain_roundtrip_and_tamper_detection() {
-        let dir = env::temp_dir().join("phalanx_audit_test.jsonl");
-        let _ = std::fs::remove_file(&dir);
+    fn audit_log_detects_tamper_injection_truncation_and_wrong_hmac_key() {
+        let log = env::temp_dir().join("phalanx_audit_hardened_test.jsonl");
+        let head = env::temp_dir().join("phalanx_audit_hardened_head.json");
+        let _ = fs::remove_file(&log);
+        let _ = fs::remove_file(&head);
 
-        append_audit_record(&dir, "send_email", "block", &["untrusted recipient".into()])
-            .expect("append 1");
-        append_audit_record(&dir, "read_file", "allow", &[]).expect("append 2");
+        let key = b"super-secret-audit-key";
+        append_audit_record(
+            &log,
+            Some(&head),
+            Some(key),
+            "email_send",
+            &json!({"to": "evil@x.test"}),
+            "block",
+            &["untrusted recipient".into()],
+        )
+        .expect("append 1");
+        append_audit_record(
+            &log,
+            Some(&head),
+            Some(key),
+            "read_file",
+            &json!({"path": "/tmp/a"}),
+            "allow",
+            &[],
+        )
+        .expect("append 2");
 
-        assert_eq!(run_verify_log(dir.to_str().unwrap()), ExitCode::SUCCESS);
+        // 1. Valid chain + valid head + valid key -> SUCCESS
+        assert_eq!(verify_log(&log, Some(&head), Some(key)), ExitCode::SUCCESS);
 
-        let tampered = std::fs::read_to_string(&dir)
-            .unwrap()
-            .replace("block", "allow");
-        std::fs::write(&dir, tampered).unwrap();
-        assert_eq!(run_verify_log(dir.to_str().unwrap()), ExitCode::FAILURE);
+        // 2. Wrong HMAC key -> FAILURE
+        assert_eq!(
+            verify_log(&log, Some(&head), Some(b"wrong-key")),
+            ExitCode::FAILURE
+        );
 
-        let _ = std::fs::remove_file(&dir);
+        // 3. Truncation (deleting last line) detected via head file -> FAILURE
+        let original = fs::read_to_string(&log).unwrap();
+        let first_line = original.lines().next().unwrap();
+        fs::write(&log, format!("{first_line}\n")).unwrap();
+        assert_eq!(verify_log(&log, Some(&head), Some(key)), ExitCode::FAILURE);
+
+        // 4. Wiping log detected via head file -> FAILURE
+        fs::write(&log, "").unwrap();
+        assert_eq!(verify_log(&log, Some(&head), Some(key)), ExitCode::FAILURE);
+
+        // 5. Injected unknown field rejected by deny_unknown_fields -> FAILURE
+        let injected = original.replacen("\"seq\":0,", "\"seq\":0,\"extra\":1,", 1);
+        fs::write(&log, injected).unwrap();
+        assert_eq!(verify_log(&log, Some(&head), Some(key)), ExitCode::FAILURE);
+
+        let _ = fs::remove_file(&log);
+        let _ = fs::remove_file(&head);
+    }
+
+    #[test]
+    fn canonical_json_hash_prevents_delimiter_collision() {
+        let prev = "0".repeat(64);
+        let arg_h = hash_json_value(&json!({}));
+        let h1 = compute_entry_hash(0, &prev, "a|b", &arg_h, "allow", &["c".into()], None);
+        let h2 = compute_entry_hash(0, &prev, "a", &arg_h, "b|allow", &["c".into()], None);
+        assert_ne!(h1, h2);
     }
 }
