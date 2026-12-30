@@ -14,3 +14,4 @@ phalanx-guard = { path = "../phalanx-guard" }
 phalanx-signals = { path = "../phalanx-signals" }
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
