@@ -5,7 +5,10 @@
 //! normalization is used only to detect obfuscation, never to rewrite an
 //! argument prior to authorization.
 
+pub mod manifest;
+
 use aho_corasick::AhoCorasick;
+use manifest::{ArgRole, ToolManifest};
 use phalanx_norm::normalize;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -136,8 +139,41 @@ pub fn evaluate(
     call: &ToolCall,
     pins: Option<&ToolPinRegistry>,
 ) -> GuardReport {
+    evaluate_with_manifest(chunks, call, pins, None)
+}
+
+/// Guard evaluation with an optional default-deny external ToolManifest.
+pub fn evaluate_with_manifest(
+    chunks: &[ContextChunk],
+    call: &ToolCall,
+    pins: Option<&ToolPinRegistry>,
+    manifest: Option<&ToolManifest>,
+) -> GuardReport {
     let mut overall_decision = Decision::Allow;
     let mut reasons = Vec::new();
+
+    // 0. Default-deny manifest check (unknown tool, missing/undeclared args, wrong types).
+    let tool_spec = if let Some(m) = manifest {
+        match m.get_tool(&call.name) {
+            Some(spec) => {
+                for v in ToolManifest::validate_call_args(spec, &call.arguments) {
+                    overall_decision = overall_decision.max(Decision::Ask);
+                    reasons.push(v);
+                }
+                Some(spec)
+            }
+            None => {
+                overall_decision = overall_decision.max(Decision::Ask);
+                reasons.push(format!(
+                    "tool '{}' is not declared in the loaded tool manifest",
+                    call.name
+                ));
+                None
+            }
+        }
+    } else {
+        None
+    };
 
     // 1. Verify pinned tool description if provided.
     if let (Some(registry), Some(desc)) = (pins, call.description.as_deref()) {
@@ -214,7 +250,22 @@ pub fn evaluate(
     let mut early_findings = Vec::with_capacity(raw_args.len());
 
     for (key, value) in &raw_args {
-        let is_privileged = is_privileged_key(key) || looks_like_privileged_value(value);
+        let is_privileged = if let Some(spec) = tool_spec {
+            let top_key = key.split('.').next().unwrap_or(key);
+            match spec
+                .arguments
+                .iter()
+                .find(|a| a.name == top_key)
+                .map(|a| a.role)
+            {
+                Some(ArgRole::Destination | ArgRole::Amount | ArgRole::Currency) => true,
+                Some(ArgRole::Inert) => looks_like_privileged_value(value),
+                Some(ArgRole::Payload) => looks_like_privileged_value(value),
+                None => true, // Undeclared argument defaults to privileged
+            }
+        } else {
+            is_privileged_key(key) || looks_like_privileged_value(value)
+        };
         is_priv_flags.push(is_privileged);
 
         // (a) Control chars or invisible/bidi chars inside any argument -> Block.
@@ -747,6 +798,62 @@ mod tests {
         };
         assert_eq!(
             evaluate(&chunks, &zero, Some(&pins)).decision,
+            Decision::Ask
+        );
+    }
+
+    #[test]
+    fn manifest_enforces_default_deny_on_unknown_tool_and_arg_types() {
+        let m = ToolManifest::from_json_str(
+            r#"{
+                "tools": [{
+                    "name": "email_send",
+                    "effect": "send_message",
+                    "arguments": [
+                        {"name": "to", "type": "string", "role": "destination", "required": true},
+                        {"name": "body", "type": "string", "role": "payload", "required": true}
+                    ]
+                }]
+            }"#,
+        )
+        .expect("valid manifest");
+
+        let chunks = vec![ContextChunk {
+            source: SourceKind::UserPrompt,
+            trust: TrustLevel::Trusted,
+            content: "Email alice@company.org hello".into(),
+        }];
+
+        // Unknown tool -> Ask
+        let unknown = ToolCall {
+            name: "drop_all".into(),
+            arguments: json!({}),
+            description: None,
+        };
+        assert_eq!(
+            evaluate_with_manifest(&chunks, &unknown, None, Some(&m)).decision,
+            Decision::Ask
+        );
+
+        // Undeclared argument -> Ask
+        let extra = ToolCall {
+            name: "email_send".into(),
+            arguments: json!({"to": "alice@company.org", "body": "hi", "bcc": "spy@evil.test"}),
+            description: None,
+        };
+        assert_eq!(
+            evaluate_with_manifest(&chunks, &extra, None, Some(&m)).decision,
+            Decision::Ask
+        );
+
+        // Wrong type (number instead of string) -> Ask
+        let bad_type = ToolCall {
+            name: "email_send".into(),
+            arguments: json!({"to": 12345, "body": "hi"}),
+            description: None,
+        };
+        assert_eq!(
+            evaluate_with_manifest(&chunks, &bad_type, None, Some(&m)).decision,
             Decision::Ask
         );
     }

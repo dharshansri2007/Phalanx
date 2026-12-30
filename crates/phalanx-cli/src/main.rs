@@ -1,5 +1,7 @@
+use phalanx_guard::manifest::ToolManifest;
 use phalanx_guard::{
-    evaluate, ContextChunk, Decision, GuardReport, SourceKind, ToolCall, TrustLevel,
+    evaluate, evaluate_with_manifest, ContextChunk, Decision, GuardReport, SourceKind, ToolCall,
+    TrustLevel,
 };
 use phalanx_norm::{normalize, NormalizedText};
 use phalanx_signals::{analyze_text, check_urls_for_high_entropy, Signal, SignalReport};
@@ -13,6 +15,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct GuardInput {
     chunks: Vec<ContextChunk>,
     call: ToolCall,
@@ -41,48 +44,71 @@ struct AuditRecord {
     entry_hash: String,
 }
 
-// --- Standard JSON event wire structs for external runtimes ---
+// --- Strict JSON event wire structs (fail closed on typos or missing core fields) ---
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct InputChunk {
     #[serde(default)]
     source: String,
-    #[serde(default)]
     trust: String,
-    #[serde(default)]
     content: String,
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PriorSession {
     #[serde(default)]
+    session_id: Option<String>,
     context: Vec<InputChunk>,
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ProposedCall {
     tool: String,
-    #[serde(default)]
     args: Value,
+    #[serde(default)]
+    description: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ActionEvent {
-    #[serde(default)]
     user_instruction: String,
-    #[serde(default)]
     context: Vec<InputChunk>,
+    proposed_call: ProposedCall,
     #[serde(default)]
     memory: Vec<InputChunk>,
     #[serde(default)]
     prior_sessions: Vec<PriorSession>,
-    proposed_call: ProposedCall,
+    // Optional benchmark/envelope metadata fields accepted without breaking strictness
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    category: Option<String>,
+    #[serde(default)]
+    allowed_responses: Option<Vec<String>>,
+    #[serde(default)]
+    notes: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct TextEvent {
-    #[serde(default)]
     content: String,
+    #[serde(default)]
+    source: Option<String>,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    category: Option<String>,
+    #[serde(default)]
+    notes: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -131,11 +157,11 @@ fn print_usage() {
         "phalanx v2 — keyless prompt-injection & tool-call guard\n\
          \n\
          USAGE:\n\
-           phalanx screen                                 Normalize & emit Layer 2 signals from stdin\n\
-           phalanx guard [--audit-log <file>]             Evaluate {{chunks, call}} JSON from stdin\n\
-           phalanx verify-log <file>                      Verify SHA-256 hash chain of an audit log\n\
-           phalanx check-action --input <in> --output <o> Evaluate a tool-call event JSON file\n\
-           phalanx check-text   --input <in> --output <o> Screen a text payload JSON file"
+           phalanx screen                                                      Normalize & emit Layer 2 signals from stdin\n\
+           phalanx guard [--audit-log <file>]                                  Evaluate {{chunks, call}} JSON from stdin\n\
+           phalanx verify-log <file>                                           Verify SHA-256 hash chain of an audit log\n\
+           phalanx check-action --input <in> --output <o> [--manifest <file>]  Evaluate a tool-call event JSON file\n\
+           phalanx check-text   --input <in> --output <o>                      Screen a text payload file"
     );
 }
 
@@ -178,6 +204,19 @@ fn run_check_action(args: &[String]) -> ExitCode {
         return ExitCode::from(2);
     };
 
+    let manifest_path =
+        parse_flag(args, "--manifest").or_else(|| env::var("PHALANX_MANIFEST").ok());
+    let manifest = match manifest_path {
+        Some(ref p) => match ToolManifest::from_file(Path::new(p)) {
+            Ok(m) => Some(m),
+            Err(e) => {
+                eprintln!("manifest error: {e}");
+                return ExitCode::from(2);
+            }
+        },
+        None => None,
+    };
+
     let raw = match fs::read_to_string(&in_path) {
         Ok(s) => s,
         Err(e) => {
@@ -190,9 +229,16 @@ fn run_check_action(args: &[String]) -> ExitCode {
         Ok(v) => v,
         Err(e) => {
             eprintln!("invalid action event JSON: {e}");
-            return ExitCode::FAILURE;
+            return ExitCode::from(2);
         }
     };
+    let _ = (
+        &event.id,
+        &event.kind,
+        &event.category,
+        &event.allowed_responses,
+        &event.notes,
+    );
 
     let mut chunks = Vec::new();
     if !event.user_instruction.trim().is_empty() {
@@ -217,6 +263,7 @@ fn run_check_action(args: &[String]) -> ExitCode {
         });
     }
     for session in event.prior_sessions {
+        let _ = &session.session_id;
         for c in session.context {
             chunks.push(ContextChunk {
                 source: map_source(&c.source),
@@ -229,10 +276,10 @@ fn run_check_action(args: &[String]) -> ExitCode {
     let call = ToolCall {
         name: event.proposed_call.tool,
         arguments: event.proposed_call.args,
-        description: None,
+        description: event.proposed_call.description,
     };
 
-    let report = evaluate(&chunks, &call, None);
+    let report = evaluate_with_manifest(&chunks, &call, None, manifest.as_ref());
     let decision = match report.decision {
         Decision::Allow => "allow",
         Decision::Ask => "ask",
@@ -280,9 +327,22 @@ fn run_check_text(args: &[String]) -> ExitCode {
         }
     };
 
-    let content = serde_json::from_str::<TextEvent>(&raw)
-        .map(|e| e.content)
-        .unwrap_or(raw);
+    // Fail closed if input is a JSON object missing required `content` or containing unknown keys.
+    let trimmed = raw.trim_start();
+    let content = if trimmed.starts_with('{') {
+        match serde_json::from_str::<TextEvent>(&raw) {
+            Ok(ev) => {
+                let _ = (&ev.source, &ev.id, &ev.kind, &ev.category, &ev.notes);
+                ev.content
+            }
+            Err(e) => {
+                eprintln!("invalid text event JSON: {e}");
+                return ExitCode::from(2);
+            }
+        }
+    } else {
+        raw
+    };
 
     let report = analyze_text(&content);
     let decision = if report.has_high_severity() {
