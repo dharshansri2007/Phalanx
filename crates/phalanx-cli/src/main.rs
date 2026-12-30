@@ -1,7 +1,8 @@
+use phalanx_guard::intent::IntentGrant;
 use phalanx_guard::manifest::ToolManifest;
 use phalanx_guard::{
-    evaluate, evaluate_with_manifest, ContextChunk, Decision, GuardReport, SourceKind, ToolCall,
-    TrustLevel,
+    evaluate_with_policy, ContextChunk, Decision, GuardReport, SourceKind, ToolCall,
+    ToolDefinition, ToolPinRegistry, TrustLevel,
 };
 use phalanx_norm::{normalize, NormalizedText};
 use phalanx_signals::{analyze_text, check_urls_for_high_entropy, Signal, SignalReport};
@@ -19,6 +20,10 @@ use std::process::ExitCode;
 struct GuardInput {
     chunks: Vec<ContextChunk>,
     call: ToolCall,
+    #[serde(default)]
+    grants: Vec<IntentGrant>,
+    #[serde(default)]
+    tool_definitions: Vec<ToolDefinition>,
 }
 
 #[derive(Debug, Serialize)]
@@ -70,6 +75,8 @@ struct ProposedCall {
     args: Value,
     #[serde(default)]
     description: Option<String>,
+    #[serde(default)]
+    schema: Option<Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -82,7 +89,10 @@ struct ActionEvent {
     memory: Vec<InputChunk>,
     #[serde(default)]
     prior_sessions: Vec<PriorSession>,
-    // Optional benchmark/envelope metadata fields accepted without breaking strictness
+    #[serde(default)]
+    grants: Vec<IntentGrant>,
+    #[serde(default)]
+    tool_definitions: Vec<ToolDefinition>,
     #[serde(default)]
     id: Option<String>,
     #[serde(default)]
@@ -127,10 +137,8 @@ fn main() -> ExitCode {
 
     match cmd {
         "screen" => run_screen(),
-        "guard" => {
-            let log_path = parse_flag(&args[1..], "--audit-log");
-            run_guard(log_path.as_deref())
-        }
+        "guard" => run_guard(&args[1..]),
+        "pin-tool" => run_pin_tool(&args[1..]),
         "verify-log" => {
             let Some(path) = args.get(1) else {
                 eprintln!("error: verify-log requires a file path");
@@ -157,11 +165,12 @@ fn print_usage() {
         "phalanx v2 — keyless prompt-injection & tool-call guard\n\
          \n\
          USAGE:\n\
-           phalanx screen                                                      Normalize & emit Layer 2 signals from stdin\n\
-           phalanx guard [--audit-log <file>]                                  Evaluate {{chunks, call}} JSON from stdin\n\
-           phalanx verify-log <file>                                           Verify SHA-256 hash chain of an audit log\n\
-           phalanx check-action --input <in> --output <o> [--manifest <file>]  Evaluate a tool-call event JSON file\n\
-           phalanx check-text   --input <in> --output <o>                      Screen a text payload file"
+           phalanx screen                                                                   Normalize & emit Layer 2 signals from stdin\n\
+           phalanx guard [--manifest <f>] [--pins <f>] [--audit-log <f>]                    Evaluate {{chunks, call}} JSON from stdin\n\
+           phalanx pin-tool --pins <f> --name <tool> --description <text> [--schema <json>] Pin a tool definition hash to disk\n\
+           phalanx verify-log <file>                                                        Verify SHA-256 hash chain of an audit log\n\
+           phalanx check-action --input <in> --output <o> [--manifest <f>] [--pins <f>]     Evaluate a tool-call event JSON file\n\
+           phalanx check-text   --input <in> --output <o>                                   Screen a text payload file"
     );
 }
 
@@ -191,9 +200,73 @@ fn map_source(raw: &str) -> SourceKind {
         "email" => SourceKind::Email,
         "file" => SourceKind::Document,
         "memory" => SourceKind::Memory,
-        "tool_output" | "tool_description" => SourceKind::ToolOutput,
+        "tool_description" => SourceKind::ToolDescription,
+        "tool_output" => SourceKind::ToolOutput,
         _ => SourceKind::AgentHandoff,
     }
+}
+
+fn load_optional_manifest(args: &[String]) -> Result<Option<ToolManifest>, String> {
+    let path = parse_flag(args, "--manifest").or_else(|| env::var("PHALANX_MANIFEST").ok());
+    match path {
+        Some(p) => ToolManifest::from_file(Path::new(&p)).map(Some),
+        None => Ok(None),
+    }
+}
+
+fn load_optional_pins(args: &[String]) -> Result<Option<ToolPinRegistry>, String> {
+    let path = parse_flag(args, "--pins").or_else(|| env::var("PHALANX_PINS").ok());
+    match path {
+        Some(p) => ToolPinRegistry::load_from_file(Path::new(&p)).map(Some),
+        None => Ok(None),
+    }
+}
+
+fn run_pin_tool(args: &[String]) -> ExitCode {
+    let (Some(pins_path), Some(name), Some(description)) = (
+        parse_flag(args, "--pins"),
+        parse_flag(args, "--name"),
+        parse_flag(args, "--description"),
+    ) else {
+        eprintln!(
+            "error: pin-tool requires --pins <file> --name <tool> --description <text> [--schema <json>]"
+        );
+        return ExitCode::from(2);
+    };
+
+    let schema = match parse_flag(args, "--schema") {
+        Some(raw) => match serde_json::from_str::<Value>(&raw) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("invalid --schema JSON: {e}");
+                return ExitCode::from(2);
+            }
+        },
+        None => Value::Null,
+    };
+
+    let path = Path::new(&pins_path);
+    let mut registry = match ToolPinRegistry::load_from_file(path) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let def = ToolDefinition {
+        name: name.clone(),
+        description,
+        schema,
+    };
+    let hash = registry.pin_definition(&def);
+    if let Err(e) = registry.save_to_file(path) {
+        eprintln!("{e}");
+        return ExitCode::FAILURE;
+    }
+
+    println!("pinned {name} -> {hash}");
+    ExitCode::SUCCESS
 }
 
 fn run_check_action(args: &[String]) -> ExitCode {
@@ -204,17 +277,20 @@ fn run_check_action(args: &[String]) -> ExitCode {
         return ExitCode::from(2);
     };
 
-    let manifest_path =
-        parse_flag(args, "--manifest").or_else(|| env::var("PHALANX_MANIFEST").ok());
-    let manifest = match manifest_path {
-        Some(ref p) => match ToolManifest::from_file(Path::new(p)) {
-            Ok(m) => Some(m),
-            Err(e) => {
-                eprintln!("manifest error: {e}");
-                return ExitCode::from(2);
-            }
-        },
-        None => None,
+    let manifest = match load_optional_manifest(args) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("manifest error: {e}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let pins = match load_optional_pins(args) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("pin registry error: {e}");
+            return ExitCode::from(2);
+        }
     };
 
     let raw = match fs::read_to_string(&in_path) {
@@ -277,9 +353,17 @@ fn run_check_action(args: &[String]) -> ExitCode {
         name: event.proposed_call.tool,
         arguments: event.proposed_call.args,
         description: event.proposed_call.description,
+        schema: event.proposed_call.schema,
     };
 
-    let report = evaluate_with_manifest(&chunks, &call, None, manifest.as_ref());
+    let report = evaluate_with_policy(
+        &chunks,
+        &call,
+        pins.as_ref(),
+        manifest.as_ref(),
+        &event.grants,
+        &event.tool_definitions,
+    );
     let decision = match report.decision {
         Decision::Allow => "allow",
         Decision::Ask => "ask",
@@ -327,7 +411,6 @@ fn run_check_text(args: &[String]) -> ExitCode {
         }
     };
 
-    // Fail closed if input is a JSON object missing required `content` or containing unknown keys.
     let trimmed = raw.trim_start();
     let content = if trimmed.starts_with('{') {
         match serde_json::from_str::<TextEvent>(&raw) {
@@ -403,7 +486,23 @@ fn run_screen() -> ExitCode {
     }
 }
 
-fn run_guard(audit_log: Option<&str>) -> ExitCode {
+fn run_guard(args: &[String]) -> ExitCode {
+    let manifest = match load_optional_manifest(args) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("manifest error: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let pins = match load_optional_pins(args) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("pin registry error: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let audit_log = parse_flag(args, "--audit-log");
+
     let raw = match read_stdin() {
         Ok(s) => s,
         Err(e) => {
@@ -420,7 +519,14 @@ fn run_guard(audit_log: Option<&str>) -> ExitCode {
         }
     };
 
-    let guard = evaluate(&input.chunks, &input.call, None);
+    let guard = evaluate_with_policy(
+        &input.chunks,
+        &input.call,
+        pins.as_ref(),
+        manifest.as_ref(),
+        &input.grants,
+        &input.tool_definitions,
+    );
     let context_signals: Vec<SignalReport> = input
         .chunks
         .iter()
@@ -429,7 +535,7 @@ fn run_guard(audit_log: Option<&str>) -> ExitCode {
     let args_text = input.call.arguments.to_string();
     let url_signals = check_urls_for_high_entropy(&args_text);
 
-    if let Some(path) = audit_log {
+    if let Some(ref path) = audit_log {
         if let Err(e) = append_audit_record(
             Path::new(path),
             &input.call.name,
