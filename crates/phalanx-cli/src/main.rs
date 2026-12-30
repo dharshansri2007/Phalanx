@@ -200,7 +200,11 @@ fn compute_entry_hash(
         hasher.update(b"|");
         hasher.update(r.as_bytes());
     }
-    hasher.finalize().iter().map(|b| format!("{b:02x}")).collect()
+    hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 fn append_audit_record(

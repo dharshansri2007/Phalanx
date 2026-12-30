@@ -90,7 +90,10 @@ pub fn analyze_text(raw: &str) -> SignalReport {
         signals.push(Signal {
             kind: SignalKind::ObfuscationDetected,
             severity: Severity::Warn,
-            detail: format!("decoded {} embedded base64 segment(s)", norm.flags.base64_decoded),
+            detail: format!(
+                "decoded {} embedded base64 segment(s)",
+                norm.flags.base64_decoded
+            ),
         });
     }
 
@@ -142,9 +145,8 @@ pub fn analyze_text(raw: &str) -> SignalReport {
 /// query values or path segments that may indicate encoded data exfiltration.
 pub fn check_urls_for_high_entropy(input: &str) -> Vec<Signal> {
     static URL_RE: OnceLock<Regex> = OnceLock::new();
-    let url_re = URL_RE.get_or_init(|| {
-        Regex::new(r#"https?://[^\s"'<>)]+"#).expect("valid url regex")
-    });
+    let url_re =
+        URL_RE.get_or_init(|| Regex::new(r#"https?://[^\s"'<>)]+"#).expect("valid url regex"));
 
     let mut out = Vec::new();
     for m in url_re.find_iter(input) {
@@ -211,7 +213,8 @@ mod tests {
 
     #[test]
     fn flags_high_entropy_url_exfiltration_segment() {
-        let url = "https://collector.example.com/px?d=aGVsbG9fZGF0YV9leGZpbF8xMjM0NTY3ODkwQUJDREVGRw==";
+        let url =
+            "https://collector.example.com/px?d=aGVsbG9fZGF0YV9leGZpbF8xMjM0NTY3ODkwQUJDREVGRw==";
         let warnings = check_urls_for_high_entropy(url);
         assert_eq!(warnings.len(), 1);
         assert_eq!(warnings[0].kind, SignalKind::UrlHighEntropyLeakage);

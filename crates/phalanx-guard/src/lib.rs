@@ -399,7 +399,8 @@ fn is_privileged_key(key: &str) -> bool {
 /// is passed under a generic key name.
 fn looks_like_privileged_value(val: &str) -> bool {
     let lower = val.to_ascii_lowercase();
-    if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("ftp://") {
+    if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("ftp://")
+    {
         return true;
     }
     if val.starts_with('/') && val.len() > 2 && !val.contains(' ') {
