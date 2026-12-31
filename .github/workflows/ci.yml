@@ -28,4 +28,7 @@ jobs:
       - name: Run full regression, intent-attack, and holdout gate
         run: python3 tests/regressions/ci_gate.py
       - name: MCP Proxy E2E
+        env:
+          PHALANX_BIN: target/release/phalanx
+          PHALANX_MANIFEST: configs/tools.example.json
         run: python3 tests/regressions/mcp_proxy_e2e.py
