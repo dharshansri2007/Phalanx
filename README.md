@@ -110,6 +110,8 @@ Environment variable defaults are also supported: `PHALANX_MANIFEST`, `PHALANX_P
 
 `adapters/action_adapter.py` talks to `phalanx serve` by default with per-request correlation IDs, read timeouts, and worker termination on any exception (set `PHALANX_NO_SERVE=1` for one-shot `check-action`). It resolves the binary from `PHALANX_BIN`, `CARGO_TARGET_DIR/release/phalanx`, `target/release/phalanx`, or `PATH`, and defaults to `configs/tools.example.json` unless `PHALANX_MANIFEST` is set. `adapters/text_adapter.py` reuses the same `_resolve_bin()` helper (no `/tmp` default).
 
+> **v2.2.1 note:** When invoked directly by an external runner without the repository root on `sys.path`, run `adapters/text_adapter.py` with `PYTHONPATH=<repo-root>` until `v2.2.2` adds automatic repo-root path resolution.
+
 ---
 
 ## Verification Results
