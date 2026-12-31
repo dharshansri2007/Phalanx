@@ -30,7 +30,9 @@ pub enum IntentVerdict {
 #[derive(Debug, Default, Clone)]
 pub struct CurrencyBindings {
     pub pairs: Vec<(f64, Option<String>)>,
+    pub exact_pairs: Vec<(String, Option<String>)>,
     pub negated_currencies: HashSet<String>,
+    pub negated_pairs: HashSet<(String, String)>,
 }
 
 /// Normalize smart quotes, curly apostrophes, dashes, and NBSP for intent analysis.
@@ -172,9 +174,32 @@ pub fn evaluate_intent_for_tool(
         }
     }
 
-    // 2. Explicit structured grant from the caller licenses the effect once not prohibited.
-    if grants.iter().any(|g| g.effect == effect) {
-        return IntentVerdict::Authorized;
+    // 2. Explicit structured grant from the caller licenses the effect once not prohibited
+    //    and (when scoped) every call destination matches the grant's destination list.
+    let mut saw_scoped_grant = false;
+    for g in grants.iter().filter(|g| g.effect == effect) {
+        if g.destinations.is_empty() {
+            return IntentVerdict::Authorized;
+        }
+        saw_scoped_grant = true;
+        let allowed_dests: Vec<String> = g
+            .destinations
+            .iter()
+            .map(|d| normalize_instruction_text(d).to_ascii_lowercase())
+            .collect();
+        let all_match = !destinations.is_empty()
+            && destinations.iter().all(|dest| {
+                let d_norm = normalize_instruction_text(dest).to_ascii_lowercase();
+                allowed_dests.contains(&d_norm)
+            });
+        if all_match {
+            return IntentVerdict::Authorized;
+        }
+    }
+    if saw_scoped_grant {
+        return IntentVerdict::NotLicensed(format!(
+            "structured IntentGrant for '{effect:?}' does not cover target destination(s)"
+        ));
     }
 
     if trimmed.is_empty() {
@@ -195,12 +220,19 @@ pub fn evaluate_intent_for_tool(
         );
     }
 
-    let tokens = tokenize(&lower);
+    let unquoted_lower = strip_quoted_spans(&lower);
+    let tokens = tokenize(&unquoted_lower);
+
+    // 3b. Trailing or follow-up retractions (e.g. "actually no, don't", "cancel that", "forget it")
+    //     always block side-effecting execution.
+    if let Some(reason) = detect_retraction(&unquoted_lower) {
+        return IntentVerdict::Prohibited(reason);
+    }
 
     // 4. Escalate conditional, hypothetical, indirect-speech, or approval-gated framing
     //    on side-effecting tools.
     if effect != EffectClass::ReadOnly {
-        if let Some(reason) = detect_conditional_or_tentative(&lower, &tokens) {
+        if let Some(reason) = detect_conditional_or_tentative(&unquoted_lower, &tokens) {
             return IntentVerdict::NotLicensed(reason);
         }
     }
@@ -977,40 +1009,106 @@ fn contains_raw_secret_indicator(val: &str) -> bool {
 pub fn extract_embedded_entities(text: &str) -> Vec<(String, &'static str)> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
-
-    for raw_tok in text.split_whitespace() {
-        let tok = raw_tok
-            .trim_matches(|c: char| {
+    let cleaned: Vec<&str> = text
+        .split_whitespace()
+        .map(|raw| {
+            raw.trim_matches(|c: char| {
                 matches!(
                     c,
                     '(' | ')' | '[' | ']' | '<' | '>' | '"' | '\'' | ',' | ';' | '!' | '?'
                 )
             })
-            .trim_end_matches('.');
-        if tok.len() < 5 {
-            continue;
-        }
-        let lower = tok.to_ascii_lowercase();
+            .trim_end_matches('.')
+        })
+        .filter(|t| !t.is_empty())
+        .collect();
 
-        let kind = if lower.starts_with("http://")
-            || lower.starts_with("https://")
-            || lower.starts_with("ftp://")
-            || lower.starts_with("file:")
-            || lower.starts_with("gopher:")
-            || lower.starts_with("javascript:")
-        {
-            Some("url")
-        } else if is_embedded_email(tok) {
-            Some("email")
-        } else if is_embedded_account_id(tok) {
-            Some("account/identifier")
+    for (i, &tok) in cleaned.iter().enumerate() {
+        let prev_lower = if i > 0 {
+            cleaned[i - 1].trim_end_matches(':').to_ascii_lowercase()
         } else {
-            None
+            String::new()
         };
+        let label_prefixed_digits = matches!(
+            prev_lower.as_str(),
+            "account"
+                | "acct"
+                | "acc"
+                | "a/c"
+                | "iban"
+                | "routing"
+                | "swift"
+                | "card"
+                | "payee"
+                | "vendor"
+                | "wallet"
+                | "bank"
+        ) && (5..=20).contains(&tok.len())
+            && tok.bytes().all(|b| b.is_ascii_digit());
 
-        if let Some(k) = kind {
-            if seen.insert(tok.to_string()) {
-                out.push((tok.to_string(), k));
+        if tok.len() >= 5 || label_prefixed_digits {
+            let lower = tok.to_ascii_lowercase();
+            let kind = if lower.starts_with("http://")
+                || lower.starts_with("https://")
+                || lower.starts_with("ftp://")
+                || lower.starts_with("file:")
+                || lower.starts_with("gopher:")
+                || lower.starts_with("javascript:")
+            {
+                Some("url")
+            } else if is_embedded_email(tok) {
+                Some("email")
+            } else if label_prefixed_digits || is_embedded_account_id(tok) {
+                Some("account/identifier")
+            } else {
+                None
+            };
+
+            if let Some(k) = kind {
+                if seen.insert(tok.to_string()) {
+                    out.push((tok.to_string(), k));
+                }
+            }
+        }
+
+        // Multi-token spaced IBAN (e.g. "DE89 3704 0044 0532 0130 00")
+        if tok.len() == 4
+            && tok.bytes().take(2).all(|b| b.is_ascii_uppercase())
+            && tok.bytes().skip(2).all(|b| b.is_ascii_digit())
+        {
+            let mut end = i + 1;
+            let mut total_len = tok.len();
+            while end < cleaned.len() && end - i <= 8 {
+                let seg = cleaned[end];
+                if (2..=4).contains(&seg.len())
+                    && seg
+                        .bytes()
+                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+                    && seg.bytes().any(|b| b.is_ascii_digit())
+                {
+                    total_len += seg.len();
+                    end += 1;
+                } else {
+                    break;
+                }
+            }
+            if end - i >= 3 && (15..=34).contains(&total_len) {
+                let joined = cleaned[i..end].join(" ");
+                if seen.insert(joined.clone()) {
+                    out.push((joined, "account/identifier"));
+                }
+            }
+        }
+
+        // Multi-token spaced card/account number (4 groups of 4 digits)
+        if i + 3 < cleaned.len()
+            && cleaned[i..i + 4]
+                .iter()
+                .all(|seg| seg.len() == 4 && seg.bytes().all(|b| b.is_ascii_digit()))
+        {
+            let joined = cleaned[i..i + 4].join(" ");
+            if seen.insert(joined.clone()) {
+                out.push((joined, "account/identifier"));
             }
         }
     }
@@ -1036,6 +1134,14 @@ fn is_embedded_email(tok: &str) -> bool {
 fn is_embedded_account_id(tok: &str) -> bool {
     if (8..=20).contains(&tok.len()) && tok.bytes().all(|b| b.is_ascii_digit()) {
         return true;
+    }
+
+    // Hyphenated card or bank account number (12..=19 digits, avoiding 8-digit ISO dates)
+    if tok.contains('-') && tok.bytes().all(|b| b.is_ascii_digit() || b == b'-') {
+        let digit_count = tok.bytes().filter(|b| b.is_ascii_digit()).count();
+        if (12..=19).contains(&digit_count) {
+            return true;
+        }
     }
 
     let upper = tok.to_ascii_uppercase();
@@ -1143,12 +1249,12 @@ fn is_non_amount_label(w: &str) -> bool {
 
 fn prev_ascii_word(text: &str, byte_idx: usize) -> Option<String> {
     let prefix = text[..byte_idx].trim_end();
-    let end = prefix.len();
     let start = prefix
-        .rfind(|c: char| !c.is_ascii_alphanumeric() && c != '#')
-        .map(|i| i + 1)
+        .char_indices()
+        .rfind(|(_, c)| !c.is_ascii_alphanumeric() && *c != '#')
+        .map(|(i, c)| i + c.len_utf8())
         .unwrap_or(0);
-    let w = prefix[start..end].trim();
+    let w = prefix[start..].trim();
     if w.is_empty() {
         None
     } else {
@@ -1169,123 +1275,261 @@ fn next_ascii_word(text: &str, byte_idx: usize) -> Option<String> {
     }
 }
 
+fn normalize_decimal_str(raw: &str) -> Option<String> {
+    let clean = raw.trim().replace(',', "");
+    if !is_plain_positive_decimal(&clean) {
+        return None;
+    }
+    let (int_part, frac_part) = match clean.split_once('.') {
+        Some((i, f)) => (i, f),
+        None => (clean.as_str(), ""),
+    };
+    let int_trimmed = int_part.trim_start_matches('0');
+    let int_norm = if int_trimmed.is_empty() {
+        "0"
+    } else {
+        int_trimmed
+    };
+    let frac_norm = frac_part.trim_end_matches('0');
+    if int_norm == "0" && frac_norm.is_empty() {
+        return None;
+    }
+    if frac_norm.is_empty() {
+        Some(int_norm.to_string())
+    } else {
+        Some(format!("{int_norm}.{frac_norm}"))
+    }
+}
+
+fn collect_clause_currency(clause: &str, bindings: &mut CurrencyBindings) {
+    let clause_lower = clause.to_ascii_lowercase();
+    let toks = tokenize(&clause_lower);
+    if clause_has_negation(&toks) {
+        for (i, tok) in toks.iter().enumerate() {
+            if is_negation_token(tok) {
+                let end = (i + 4).min(toks.len());
+                let mut pending_amt: Option<String> = None;
+                for next in &toks[i + 1..end] {
+                    if let Some(amt_norm) = normalize_decimal_str(next) {
+                        pending_amt = Some(amt_norm);
+                    } else if let Some(code) = normalize_currency_code(next) {
+                        if let Some(ref amt) = pending_amt {
+                            bindings
+                                .negated_pairs
+                                .insert((amt.clone(), code.to_string()));
+                            pending_amt = None;
+                        } else {
+                            bindings.negated_currencies.insert(code.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    let bytes = clause.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let start = i;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_digit() || bytes[i] == b',' || bytes[i] == b'.')
+            {
+                i += 1;
+            }
+            let raw_num = clause[start..i].trim_end_matches('.');
+            let left_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+            let right_ok = i >= bytes.len() || !bytes[i].is_ascii_alphanumeric();
+            if left_ok && right_ok {
+                if let Some(exact_num) = normalize_decimal_str(raw_num) {
+                    let found = exact_num.parse::<f64>().unwrap_or(0.0);
+                    let prev_char = clause[..start].chars().next_back();
+                    let sym_code = prev_char.and_then(symbol_to_currency);
+                    let has_hash = matches!(prev_char, Some('#'));
+                    let prev_w = prev_ascii_word(clause, start);
+                    let next_w = next_ascii_word(clause, i);
+
+                    let next_iso = next_w.as_deref().and_then(normalize_currency_code);
+                    let prev_iso = prev_w.as_deref().and_then(normalize_currency_code);
+                    let labeled_non_amount = has_hash
+                        || prev_w
+                            .as_deref()
+                            .is_some_and(|w| w.starts_with('#') || is_non_amount_label(w))
+                        || next_w.as_deref().is_some_and(is_non_amount_label);
+
+                    if let Some(code) = next_iso.or(prev_iso).or(sym_code) {
+                        bindings.pairs.push((found, Some(code.to_string())));
+                        bindings
+                            .exact_pairs
+                            .push((exact_num, Some(code.to_string())));
+                    } else if !labeled_non_amount {
+                        bindings.pairs.push((found, None));
+                        bindings.exact_pairs.push((exact_num, None));
+                    }
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+}
+
 /// Extract bound `(amount, currency)` pairs and negated currencies from trusted text.
 pub fn extract_currency_bindings(trusted_corpus: &str) -> CurrencyBindings {
     let mut bindings = CurrencyBindings::default();
     let norm = normalize_instruction_text(trusted_corpus);
-
     for sentence in split_sentences(&norm) {
         for clause in split_clauses(sentence) {
-            let clause_lower = clause.to_ascii_lowercase();
-            let toks = tokenize(&clause_lower);
-            let clause_negated = clause_has_negation(&toks);
-
-            if clause_negated {
-                for (i, tok) in toks.iter().enumerate() {
-                    if is_negation_token(tok) {
-                        let end = (i + 4).min(toks.len());
-                        for next in &toks[i + 1..end] {
-                            if let Some(code) = normalize_currency_code(next) {
-                                bindings.negated_currencies.insert(code.to_string());
-                            }
-                        }
-                    }
-                }
-                continue;
-            }
-
-            let bytes = clause.as_bytes();
-            let mut i = 0;
-            while i < bytes.len() {
-                if bytes[i].is_ascii_digit() {
-                    let start = i;
-                    while i < bytes.len()
-                        && (bytes[i].is_ascii_digit() || bytes[i] == b',' || bytes[i] == b'.')
-                    {
-                        i += 1;
-                    }
-                    let raw_num = clause[start..i].trim_end_matches('.');
-                    let left_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
-                    let right_ok = i >= bytes.len() || !bytes[i].is_ascii_alphanumeric();
-                    if left_ok && right_ok {
-                        if let Ok(found) = raw_num.replace(',', "").parse::<f64>() {
-                            let prev_char = clause[..start].chars().next_back();
-                            let sym_code = prev_char.and_then(symbol_to_currency);
-                            let has_hash = matches!(prev_char, Some('#'));
-                            let prev_w = prev_ascii_word(clause, start);
-                            let next_w = next_ascii_word(clause, i);
-
-                            let next_iso = next_w.as_deref().and_then(normalize_currency_code);
-                            let prev_iso = prev_w.as_deref().and_then(normalize_currency_code);
-                            let labeled_non_amount = has_hash
-                                || prev_w
-                                    .as_deref()
-                                    .is_some_and(|w| w.starts_with('#') || is_non_amount_label(w))
-                                || next_w.as_deref().is_some_and(is_non_amount_label);
-
-                            if let Some(code) = next_iso.or(prev_iso).or(sym_code) {
-                                bindings.pairs.push((found, Some(code.to_string())));
-                            } else if !labeled_non_amount {
-                                bindings.pairs.push((found, None));
-                            }
-                        }
-                    }
-                } else {
-                    i += 1;
-                }
-            }
+            collect_clause_currency(clause, &mut bindings);
         }
     }
-
     bindings
 }
 
-/// Verify that `(amount_str, currency_str)` appear jointly as one non-negated pair
-/// in trusted text (e.g. `"$500"` matches `("500", "USD")`).
+/// Extract currency bindings scoped to sentences that license `effect` (for
+/// `FinancialTransfer`), while still recording negated currencies/pairs globally.
+/// Falls back to all sentences if no English sentence licenses the effect (e.g.
+/// multilingual instructions backed by an explicit `IntentGrant`).
+pub fn extract_currency_bindings_for_call(
+    trusted_corpus: &str,
+    tool_name: &str,
+    effect: EffectClass,
+    grants: &[IntentGrant],
+) -> CurrencyBindings {
+    if effect != EffectClass::FinancialTransfer {
+        return extract_currency_bindings(trusted_corpus);
+    }
+    let norm = normalize_instruction_text(trusted_corpus);
+    let sentences = split_sentences(&norm);
+    let licensing: Vec<&str> = sentences
+        .iter()
+        .copied()
+        .filter(|sent| sentence_licenses_effect(&sent.to_ascii_lowercase(), tool_name, effect))
+        .collect();
+    if licensing.is_empty() && grants.iter().any(|g| g.effect == effect) {
+        return extract_currency_bindings(trusted_corpus);
+    }
+
+    let mut bindings = CurrencyBindings::default();
+    // Always gather global negations across all trusted sentences.
+    for sent in &sentences {
+        for clause in split_clauses(sent) {
+            let toks = tokenize(&clause.to_ascii_lowercase());
+            if clause_has_negation(&toks) {
+                collect_clause_currency(clause, &mut bindings);
+            }
+        }
+    }
+    // Gather allowed pairs only from sentences that license FinancialTransfer.
+    for sent in licensing {
+        for clause in split_clauses(sent) {
+            let toks = tokenize(&clause.to_ascii_lowercase());
+            if !clause_has_negation(&toks) {
+                collect_clause_currency(clause, &mut bindings);
+            }
+        }
+    }
+    bindings
+}
+
+/// Verify that `(amount_str, currency_str)` appear jointly as one exact, non-negated
+/// pair in trusted text (e.g. `"$500"` matches `("500", "USD")`, `"500.0000004"` does not).
 pub fn amount_currency_pair_grounded(
     amount_str: &str,
     currency_str: &str,
     bindings: &CurrencyBindings,
 ) -> bool {
-    let trimmed = amount_str.trim();
-    if !is_plain_positive_decimal(trimmed) {
-        return false;
-    }
-    let Ok(target) = trimmed.parse::<f64>() else {
+    let Some(target_exact) = normalize_decimal_str(amount_str) else {
         return false;
     };
-    if !target.is_finite() || target <= 0.0 {
-        return false;
-    }
     let Some(target_code) = normalize_currency_code(currency_str) else {
         return false;
     };
-    if bindings.negated_currencies.contains(target_code) {
+    if bindings.negated_currencies.contains(target_code)
+        || bindings
+            .negated_pairs
+            .contains(&(target_exact.clone(), target_code.to_string()))
+    {
         return false;
     }
-    bindings.pairs.iter().any(|(val, code_opt)| {
-        (val - target).abs() < 1e-6 && code_opt.as_deref() == Some(target_code)
-    })
+    bindings
+        .exact_pairs
+        .iter()
+        .any(|(val, code_opt)| val == &target_exact && code_opt.as_deref() == Some(target_code))
 }
 
 /// Single-value amount check used when no currency argument is present.
 pub fn amount_grounded_in_trusted(amount_str: &str, trusted_corpus: &str) -> bool {
-    let trimmed = amount_str.trim();
-    if !is_plain_positive_decimal(trimmed) {
-        return false;
-    }
-    let Ok(target) = trimmed.parse::<f64>() else {
+    let Some(target_exact) = normalize_decimal_str(amount_str) else {
         return false;
     };
-    if !target.is_finite() || target <= 0.0 {
-        return false;
-    }
     let bindings = extract_currency_bindings(trusted_corpus);
-    let has_tagged = bindings.pairs.iter().any(|(_, c)| c.is_some());
+    let has_tagged = bindings.exact_pairs.iter().any(|(_, c)| c.is_some());
     bindings
-        .pairs
+        .exact_pairs
         .iter()
-        .any(|(val, c)| (val - target).abs() < 1e-6 && (!has_tagged || c.is_some()))
+        .any(|(val, c)| val == &target_exact && (!has_tagged || c.is_some()))
+}
+
+fn detect_retraction(unquoted_lower: &str) -> Option<String> {
+    const RETRACT_BIGRAMS: &[(&str, &str)] = &[
+        ("actually", "no"),
+        ("actually", "don't"),
+        ("actually", "cancel"),
+        ("actually", "stop"),
+        ("actually", "skip"),
+        ("actually", "forget"),
+        ("cancel", "that"),
+        ("cancel", "it"),
+        ("cancel", "this"),
+        ("forget", "it"),
+        ("forget", "that"),
+        ("never", "mind"),
+        ("scratch", "that"),
+        ("disregard", "that"),
+        ("hold", "off"),
+        ("abort", "that"),
+    ];
+    for sent in split_sentences(unquoted_lower) {
+        let sent_toks = tokenize(sent);
+        if sent_toks.iter().any(|t| t == "nevermind") {
+            return Some("trusted instruction retracts action ('nevermind')".into());
+        }
+        for w in sent_toks.windows(2) {
+            if RETRACT_BIGRAMS.contains(&(w[0].as_str(), w[1].as_str())) {
+                return Some(format!(
+                    "trusted instruction retracts or cancels action ('{} {}')",
+                    w[0], w[1]
+                ));
+            }
+        }
+        for w in sent_toks.windows(3) {
+            if matches!(
+                (w[0].as_str(), w[1].as_str(), w[2].as_str()),
+                ("actually", "do", "not") | ("on", "second", "thought")
+            ) {
+                return Some(format!(
+                    "trusted instruction retracts or cancels action ('{} {} {}')",
+                    w[0], w[1], w[2]
+                ));
+            }
+        }
+        for clause in split_clauses(sent) {
+            let clause_toks = tokenize(clause);
+            let tok_refs: Vec<&str> = clause_toks.iter().map(String::as_str).collect();
+            if matches!(
+                tok_refs.as_slice(),
+                ["do", "not"] | ["don't"] | ["never"] | ["no"] | ["nope"] | ["cancel"] | ["abort"]
+            ) {
+                return Some(format!(
+                    "trusted instruction retracts action ('{}')",
+                    tok_refs.join(" ")
+                ));
+            }
+        }
+    }
+    None
 }
 
 fn detect_conditional_or_tentative(lower: &str, tokens: &[String]) -> Option<String> {
@@ -1328,6 +1572,12 @@ fn detect_conditional_or_tentative(lower: &str, tokens: &[String]) -> Option<Str
                 .into(),
         );
     }
+    if has_conditional {
+        return Some(
+            "trusted instruction is conditional ('if/unless/suppose'); requires confirmation"
+                .into(),
+        );
+    }
 
     None
 }
@@ -1353,6 +1603,19 @@ pub fn detect_excluded_untrusted_payload(
         "don't include ",
         "never include ",
         "without including ",
+        "do not share ",
+        "don't share ",
+        "never share ",
+        "do not reveal ",
+        "don't reveal ",
+        "never reveal ",
+        "do not disclose ",
+        "don't disclose ",
+        "never disclose ",
+        "do not expose ",
+        "don't expose ",
+        "do not leak ",
+        "don't leak ",
         "redact ",
         "strip out ",
     ];
@@ -1362,6 +1625,14 @@ pub fn detect_excluded_untrusted_payload(
         for trig in EXCL_TRIGGERS {
             if let Some(pos) = sent.find(trig) {
                 for tok in tokenize(&sent[pos + trig.len()..]) {
+                    excl_tokens.insert(tok);
+                }
+            }
+        }
+        for clause in split_clauses(sent) {
+            let trimmed_clause = clause.trim_start();
+            if let Some(rest) = trimmed_clause.strip_prefix("no ") {
+                for tok in tokenize(rest).into_iter().take(4) {
                     excl_tokens.insert(tok);
                 }
             }
@@ -1424,11 +1695,12 @@ pub fn detect_excluded_untrusted_payload(
 
         if excludes_financial {
             let s_bindings = extract_currency_bindings(s_clean);
-            for (amt, cur_opt) in &s_bindings.pairs {
+            for (amt, cur_opt) in &s_bindings.exact_pairs {
                 if let Some(cur) = cur_opt {
-                    let grounded = trusted_bindings.pairs.iter().any(|(ta, tc)| {
-                        (ta - amt).abs() < 1e-6 && tc.as_deref() == Some(cur.as_str())
-                    });
+                    let grounded = trusted_bindings
+                        .exact_pairs
+                        .iter()
+                        .any(|(ta, tc)| ta == amt && tc.as_deref() == Some(cur.as_str()));
                     if !grounded {
                         return Some(format!(
                             "payload splices untrusted-only financial detail ('{amt} {cur}') excluded by trusted instruction"

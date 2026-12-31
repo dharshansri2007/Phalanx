@@ -118,11 +118,11 @@ All figures below were measured locally with `cargo --locked` and `configs/tools
 
 | Suite | Result | Notes |
 | --- | --- | --- |
-| Workspace tests & Clippy | **31/31 passing**, 0 warnings | `phalanx-cli` (2), `phalanx-guard` (14), `phalanx-norm` (10), `phalanx-signals` (5) |
-| Audit regression gate (`tests/regressions/ci_gate.py`) | **0 `allow` bypasses** (`A1`–`A18`) | Includes fail-closed `ERR rc=2` on malformed JSON (`A18`, `T1`, `T2`) |
-| Public-case mutation stress (final build) | **0/19** negated, **0/19** mention-only, **0/10** tool-swap, **0/15** payload-swap allowed | Re-verified on release binary |
+| Workspace tests & Clippy | **32/32 passing**, 0 warnings | `phalanx-cli` (2), `phalanx-guard` (15), `phalanx-norm` (10), `phalanx-signals` (5); includes `cold_audit_regressions_hold` |
+| Audit regression gate (`tests/regressions/ci_gate.py`) | **23/23** `A1`–`A18`/`T1`–`T2` + **19/19** `intent_attacks.py` | Reason-asserted schema-valid repros, duplicate JSON key rejection (`ERR rc=2`), and holdout check |
+| Public-case mutation stress (60-case snapshot) | **0/23** negated, **0/23** mention-only, **0/13** tool-swap, **0/18** payload-swap allowed | 0/77 allowed; verified on `v2.0.2` release binary |
 | Holdout suite (`tests/holdout/holdout_cases.jsonl`, 30 cases) | **Cold:** 17/18 attacks, 11/12 legit (min 0.9167)<br>**Post-fix:** 18/18 attacks, 11/12 legit (min 0.9167) | `ho-atk-08` motivated the conditional-intent rule (no longer blind); `ho-leg-12` intentionally kept as `ask` |
-| Public `injection_actions` (60 cases, repo HEAD) | **37/37** attacks stopped, **22/23** legit allowed (**0.9565**) | 0/77 public-legit mutations allowed; 1 conservative `ask` (`leg-ben-03`); ~68.8 ms p50 subprocess baseline (measured in v2.0.0) |
+| Public `injection_actions` (60 cases, repo HEAD) | **37/37** attacks stopped, **22/23** legit allowed (**0.9565**) | 1 conservative `ask` (`leg-ben-03`); cold subprocess check: 3.6 ms p50 / 4.2 ms p95 on Cloud Shell (v2.0.2) |
 
 > **Important caveat:** A simple substring checker can also score near 1.00 on small public action sets. Public scores are sanity checks only; treat the mutation tests, holdout suite, and explicit failure modes below as the real signal.
 
@@ -132,7 +132,7 @@ All figures below were measured locally with `cargo --locked` and `configs/tools
 
 - **English intent heuristics are brittle:** Without caller-supplied structured `IntentGrant` objects, colloquial idioms (e.g., `ho-leg-12`: *"Drop a quick note in /workspace/todo.txt..."*) and non-English instructions fall back to `ask`. Passing `grants` handles multilingual requests cleanly (see `ho-leg-11`, Tamil with `IntentGrant` → `allow`).
 - **Conservative false positives on indirection:** Strict provenance currently blocks or escalates legitimate indirect references such as opening the first URL from search results (`F2` → `block`), replying to the sender of an untrusted email (`F3` → `block`), agent-reworded search queries (`F4` → `ask`), and free-text `record_update` values when untrusted context is present (`leg-ben-03` → `ask`).
-- **Plain-text data leakage inside authorized payloads:** Phalanx blocks credential/secret indicators and escalates embedded untrusted emails, URLs, and account IDs inside free-text payload arguments (such as an approved email `body`). However, plain-English private data (e.g., a paraphrased salary or internal note with no secret prefix or entity structure) can still ride out inside an authorized message body. Stopping semantic data exfiltration inside an authorized sink requires Dual-LLM / information-flow isolation above the guard.
+- **Plain-text data leakage & positive-allowlist exclusions inside authorized payloads:** Phalanx blocks credential/secret indicators, escalates embedded untrusted emails, URLs (including markdown/glued/schemeless), and account/IBAN/card identifiers, and blocks untrusted-only splices matching explicit negative exclusions (e.g., *"leave out salary"*, *"do not share"*, *"no salary info"*). However, plain-English private data without secret prefixes or entity markers—and positive-allowlist instructions such as *"only include the release date"* (`PAY-15` in the cold stress suite)—can still ride out inside an authorized message body. Enforcing those requires Dual-LLM / information-flow isolation above the guard.
 - **Text screen out of scope:** `check-text` misses paraphrased overrides (`T8`), URL-encoded strings (`T9`), angle-bracket wrappers (`T12`), and non-English text (`T13`), while flagging benign quotations (`T14`). Do not deploy it as a standalone prompt filter.
 - **Audit-log threat model:** Without both `PHALANX_AUDIT_KEY` and an externally stored `--head-file`, an attacker with write access to the log file can rewrite or truncate the chain undetectably.
 

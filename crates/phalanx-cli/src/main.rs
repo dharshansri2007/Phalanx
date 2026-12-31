@@ -180,7 +180,10 @@ struct ProposedCall {
     args: Value,
     #[serde(default)]
     description: Option<String>,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "phalanx_guard::deserialize_opt_no_dup_keys"
+    )]
     schema: Option<Value>,
 }
 

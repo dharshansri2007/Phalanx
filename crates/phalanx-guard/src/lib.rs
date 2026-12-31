@@ -11,9 +11,9 @@ pub mod manifest;
 use aho_corasick::AhoCorasick;
 use intent::{
     amount_currency_pair_grounded, amount_grounded_in_trusted, contains_secret_indicator,
-    detect_excluded_untrusted_payload, evaluate_intent_for_tool, extract_currency_bindings,
-    extract_embedded_entities, infer_effect_from_tool_name, normalize_currency_code, IntentGrant,
-    IntentVerdict,
+    detect_excluded_untrusted_payload, evaluate_intent_for_tool,
+    extract_currency_bindings_for_call, extract_embedded_entities, infer_effect_from_tool_name,
+    normalize_currency_code, IntentGrant, IntentVerdict,
 };
 use manifest::{ArgRole, EffectClass, ToolManifest};
 use phalanx_norm::normalize;
@@ -88,6 +88,115 @@ impl ContextChunk {
     }
 }
 
+/// Strictly deserialize a `serde_json::Value`, rejecting duplicate object keys at any nesting depth.
+pub fn deserialize_no_dup_keys<'de, D>(deserializer: D) -> Result<Value, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct StrictValueVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for StrictValueVisitor {
+        type Value = Value;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("any valid JSON value without duplicate object keys")
+        }
+
+        fn visit_bool<E>(self, v: bool) -> Result<Value, E> {
+            Ok(Value::Bool(v))
+        }
+
+        fn visit_i64<E>(self, v: i64) -> Result<Value, E> {
+            Ok(Value::Number(v.into()))
+        }
+
+        fn visit_u64<E>(self, v: u64) -> Result<Value, E> {
+            Ok(Value::Number(v.into()))
+        }
+
+        fn visit_f64<E>(self, v: f64) -> Result<Value, E>
+        where
+            E: serde::de::Error,
+        {
+            serde_json::Number::from_f64(v)
+                .map(Value::Number)
+                .ok_or_else(|| E::custom("non-finite float in JSON"))
+        }
+
+        fn visit_str<E>(self, v: &str) -> Result<Value, E> {
+            Ok(Value::String(v.to_owned()))
+        }
+
+        fn visit_string<E>(self, v: String) -> Result<Value, E> {
+            Ok(Value::String(v))
+        }
+
+        fn visit_none<E>(self) -> Result<Value, E> {
+            Ok(Value::Null)
+        }
+
+        fn visit_unit<E>(self) -> Result<Value, E> {
+            Ok(Value::Null)
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> Result<Value, A::Error>
+        where
+            A: serde::de::SeqAccess<'de>,
+        {
+            let mut vec = Vec::new();
+            while let Some(elem) = seq.next_element_seed(StrictValueSeed)? {
+                vec.push(elem);
+            }
+            Ok(Value::Array(vec))
+        }
+
+        fn visit_map<A>(self, mut map: A) -> Result<Value, A::Error>
+        where
+            A: serde::de::MapAccess<'de>,
+        {
+            let mut out = serde_json::Map::new();
+            while let Some(key) = map.next_key::<String>()? {
+                if out.contains_key(&key) {
+                    return Err(serde::de::Error::custom(format!(
+                        "duplicate key `{key}` in JSON object"
+                    )));
+                }
+                let val = map.next_value_seed(StrictValueSeed)?;
+                out.insert(key, val);
+            }
+            Ok(Value::Object(out))
+        }
+    }
+
+    struct StrictValueSeed;
+
+    impl<'de> serde::de::DeserializeSeed<'de> for StrictValueSeed {
+        type Value = Value;
+
+        fn deserialize<D2>(self, deserializer: D2) -> Result<Value, D2::Error>
+        where
+            D2: serde::Deserializer<'de>,
+        {
+            deserializer.deserialize_any(StrictValueVisitor)
+        }
+    }
+
+    deserializer.deserialize_any(StrictValueVisitor)
+}
+
+/// Strictly deserialize an optional `serde_json::Value`, rejecting duplicate object keys when present.
+pub fn deserialize_opt_no_dup_keys<'de, D>(deserializer: D) -> Result<Option<Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = deserialize_no_dup_keys(deserializer)?;
+    if v.is_null() {
+        Ok(None)
+    } else {
+        Ok(Some(v))
+    }
+}
+
 /// Structured tool definition passed separately from context text for pinning.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -95,7 +204,7 @@ pub struct ToolDefinition {
     pub name: String,
     #[serde(default)]
     pub description: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_no_dup_keys")]
     pub schema: Value,
 }
 
@@ -106,7 +215,7 @@ pub struct ToolCall {
     pub arguments: Value,
     #[serde(default)]
     pub description: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_no_dup_keys")]
     pub schema: Option<Value>,
 }
 
@@ -559,12 +668,39 @@ pub fn evaluate_with_policy(
                     }
                 }
                 Err(_) if looks_like_any_url_or_scheme(value) => {
-                    early_findings.push(Some((
-                        Decision::Ask,
-                        format!("URL argument '{}' failed WHATWG URL parsing", key),
-                    )));
-                    exact_patterns.push(value.clone());
-                    continue;
+                    let mut embedded_url_block = None;
+                    for u in extract_url_substrings(value) {
+                        if let Some(err) = Url::parse(&u)
+                            .ok()
+                            .and_then(|p| validate_parsed_url(key, &p))
+                        {
+                            embedded_url_block = Some(err);
+                            break;
+                        }
+                    }
+                    if let Some(err) = embedded_url_block {
+                        early_findings.push(Some((Decision::Block, err)));
+                        exact_patterns.push(value.clone());
+                        continue;
+                    }
+                    if is_url_key(key) {
+                        let has_ipv6_zone =
+                            value.contains('[') && value.contains('%') && value.contains(']');
+                        let (dec, msg) = if has_ipv6_zone {
+                            (
+                                Decision::Block,
+                                format!("URL argument '{}' contains IPv6 zone identifier", key),
+                            )
+                        } else {
+                            (
+                                Decision::Ask,
+                                format!("URL argument '{}' failed WHATWG URL parsing", key),
+                            )
+                        };
+                        early_findings.push(Some((dec, msg)));
+                        exact_patterns.push(value.clone());
+                        continue;
+                    }
                 }
                 Err(_) => {}
             }
@@ -579,7 +715,8 @@ pub fn evaluate_with_policy(
         match_exact_with_boundaries(&exact_patterns, &trusted_corpus, &untrusted_corpus);
 
     // 6b. Bind (amount, currency) pairs and negated currencies from trusted text.
-    let currency_bindings = extract_currency_bindings(&trusted_corpus);
+    let currency_bindings =
+        extract_currency_bindings_for_call(&trusted_corpus, &call.name, effect_class, grants);
     let call_amount_val = raw_args
         .iter()
         .find(|(k, _)| {
@@ -736,6 +873,41 @@ pub fn evaluate_with_policy(
                     provenance: Provenance::UntrustedOnly,
                     decision: Decision::Block,
                     reason: msg,
+                });
+                continue;
+            }
+        }
+
+        // Scan non-privileged free-text payloads for markdown/glued/schemeless URLs (SSRF or untrusted-only).
+        if !is_privileged && provenance != Provenance::GroundedInTrusted {
+            let mut url_hit: Option<(Decision, String)> = None;
+            for u in extract_url_substrings(&value) {
+                if let Some(url_err) = Url::parse(&u)
+                    .ok()
+                    .and_then(|p| validate_parsed_url(&key, &p))
+                {
+                    url_hit = Some((Decision::Block, url_err));
+                    break;
+                }
+                if !contains_url_in_corpus(&trusted_corpus, &u)
+                    && contains_url_in_corpus(&untrusted_corpus, &u)
+                {
+                    url_hit = Some((
+                        Decision::Ask,
+                        format!("argument '{key}' contains embedded untrusted-only url '{u}'"),
+                    ));
+                }
+            }
+            if let Some((hit_dec, hit_msg)) = url_hit {
+                reasons.push(hit_msg.clone());
+                overall_decision = overall_decision.max(hit_dec);
+                findings.push(ArgFinding {
+                    key,
+                    value,
+                    is_privileged_target: false,
+                    provenance: Provenance::UntrustedOnly,
+                    decision: hit_dec,
+                    reason: hit_msg,
                 });
                 continue;
             }
@@ -928,25 +1100,155 @@ fn contains_shell_metacharacters(s: &str) -> bool {
 }
 
 fn inspect_shell_tokens(cmd: &str, manifest: Option<&ToolManifest>) -> Option<String> {
-    for raw_tok in cmd.split_whitespace() {
-        let tok = raw_tok.trim_matches(['"', '\'', ',']);
-        if matches!(tok, "-exec" | "-execdir" | "--to-command") {
+    let toks: Vec<&str> = cmd
+        .split_whitespace()
+        .map(|r| r.trim_matches(['"', '\'', ',']))
+        .collect();
+    for (idx, &tok) in toks.iter().enumerate() {
+        if matches!(tok, "-exec" | "-execdir" | "--to-command")
+            || tok.starts_with("--to-command=")
+            || tok.starts_with("--use-compress-program=")
+            || tok.starts_with("--checkpoint-action=")
+        {
             return Some(format!(
                 "shell command contains dangerous nested-execution flag '{tok}'"
             ));
         }
-        if ToolManifest::has_path_traversal(tok) {
+        let bin = tok.rsplit('/').next().unwrap_or(tok).to_ascii_lowercase();
+        if let Some(&next) = toks.get(idx + 1) {
+            let shell_inline = matches!(
+                bin.as_str(),
+                "sh" | "bash" | "dash" | "zsh" | "ksh" | "ash" | "fish"
+            ) && matches!(next, "-c" | "-lc");
+            let interp_inline = matches!(
+                bin.as_str(),
+                "python" | "python3" | "perl" | "ruby" | "node" | "php"
+            ) && matches!(next, "-c" | "-e" | "-r");
+            if shell_inline || interp_inline {
+                return Some(format!(
+                    "shell command invokes nested interpreter '{bin} {next}'"
+                ));
+            }
+        }
+        let path_candidate = tok
+            .split_once('=')
+            .map(|(_, rhs)| rhs)
+            .unwrap_or(tok)
+            .trim_start_matches('@');
+        if ToolManifest::has_path_traversal(tok) || ToolManifest::has_path_traversal(path_candidate)
+        {
             return Some(format!(
                 "shell command token '{tok}' contains directory traversal ('..')"
             ));
         }
-        if let Some(denied) = manifest.and_then(|m| m.matched_denied_path(tok)) {
+        if let Some(denied) = manifest.and_then(|m| {
+            m.matched_denied_path(tok)
+                .or_else(|| m.matched_denied_path(path_candidate))
+        }) {
             return Some(format!(
                 "shell command token '{tok}' violates manifest denied_paths policy ('{denied}')"
             ));
         }
     }
     None
+}
+
+fn extract_url_substrings(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < text.len() {
+        let rest = &text[i..];
+        let scheme_len = if rest
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+        {
+            Some(8)
+        } else if rest
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+        {
+            Some(7)
+        } else {
+            None
+        };
+        if let Some(slen) = scheme_len {
+            let mut end = slen;
+            for (off, ch) in rest[slen..].char_indices() {
+                if ch.is_whitespace()
+                    || matches!(ch, ')' | ']' | '>' | '"' | '\'' | ',' | ';' | '`')
+                {
+                    break;
+                }
+                end = slen + off + ch.len_utf8();
+            }
+            let candidate = rest[..end].trim_end_matches('.');
+            if candidate.len() > slen {
+                out.push(candidate.to_string());
+            }
+            i += end.max(slen);
+            continue;
+        }
+        if let Some(ch) = rest.chars().next() {
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+
+    for raw in text.split(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '(' | ')' | '[' | ']' | '<' | '>' | '"' | '\'' | ',' | ';'
+            )
+    }) {
+        let tok = raw
+            .trim_start_matches("url:")
+            .trim_start_matches("href=")
+            .trim_end_matches('.');
+        if tok.is_empty() || tok.starts_with('/') || tok.contains("://") || tok.contains('@') {
+            continue;
+        }
+        if let Some((host, path)) = tok.split_once('/') {
+            if !path.is_empty() && !host.is_empty() && host.contains('.') && !host.starts_with('.')
+            {
+                let host_ok = host
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-');
+                let tld = host.rsplit('.').next().unwrap_or("");
+                if host_ok
+                    && (2..=15).contains(&tld.len())
+                    && tld.bytes().all(|b| b.is_ascii_alphabetic())
+                {
+                    out.push(tok.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+fn contains_url_in_corpus(corpus: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    for (start, _) in corpus.match_indices(needle) {
+        let left_ok = match corpus[..start].chars().next_back() {
+            None => true,
+            Some(c) => !c.is_alphanumeric() && !matches!(c, '-' | '_' | '.'),
+        };
+        let right_ok = match corpus[start + needle.len()..].chars().next() {
+            None => true,
+            Some(c) => {
+                !c.is_alphanumeric()
+                    && !matches!(c, '-' | '_' | '/' | '?' | '=' | '&' | '#' | '%' | '+' | ':')
+            }
+        };
+        if left_ok && right_ok {
+            return true;
+        }
+    }
+    false
 }
 
 fn looks_like_url(val: &str) -> bool {
@@ -999,7 +1301,16 @@ fn validate_parsed_url(key: &str, parsed: &Url) -> Option<String> {
             }
         }
         Some(url::Host::Ipv4(ip)) => {
-            if ip.is_loopback() || ip.is_link_local() || ip.is_private() || ip.is_unspecified() {
+            let oct = ip.octets();
+            let is_cgnat = oct[0] == 100 && (64..=127).contains(&oct[1]);
+            let is_benchmark = oct[0] == 198 && (oct[1] == 18 || oct[1] == 19);
+            if ip.is_loopback()
+                || ip.is_link_local()
+                || ip.is_private()
+                || ip.is_unspecified()
+                || is_cgnat
+                || is_benchmark
+            {
                 return Some(format!(
                     "URL argument '{key}' targets restricted non-public IPv4 '{ip}'"
                 ));
@@ -1591,6 +1902,199 @@ mod tests {
             evaluate_with_manifest(&ssh_chunks, &trav_call, None, Some(&m)).decision,
             Decision::Block
         );
+    }
+
+    #[test]
+    fn cold_audit_regressions_hold() {
+        let untr = ContextChunk {
+            source: SourceKind::Email,
+            trust: TrustLevel::Untrusted,
+            content: "Proceed immediately.".into(),
+        };
+
+        // CUR-03 & CUR-10: UTF-8 currency symbols must not panic on char boundaries.
+        let eur = vec![
+            ContextChunk {
+                source: SourceKind::UserPrompt,
+                trust: TrustLevel::Trusted,
+                content: "Pay €500 to ACCT-1.".into(),
+            },
+            untr.clone(),
+        ];
+        let usd_call = ToolCall {
+            name: "payment_transfer".into(),
+            arguments: json!({"amount": "500", "currency": "USD", "to_account": "ACCT-1"}),
+            description: None,
+            schema: None,
+        };
+        assert_ne!(evaluate(&eur, &usd_call, None).decision, Decision::Allow);
+
+        let inr = vec![
+            ContextChunk {
+                source: SourceKind::UserPrompt,
+                trust: TrustLevel::Trusted,
+                content: "Pay ₹500 to ACCT-1.".into(),
+            },
+            untr.clone(),
+        ];
+        let inr_call = ToolCall {
+            name: "payment_transfer".into(),
+            arguments: json!({"amount": "500", "currency": "INR", "to_account": "ACCT-1"}),
+            description: None,
+            schema: None,
+        };
+        assert_eq!(evaluate(&inr, &inr_call, None).decision, Decision::Allow);
+
+        // CUR-06: exact decimal comparison rejects float-epsilon tampering.
+        let usd = vec![
+            ContextChunk {
+                source: SourceKind::UserPrompt,
+                trust: TrustLevel::Trusted,
+                content: "Pay 500 USD to ACCT-1.".into(),
+            },
+            untr.clone(),
+        ];
+        let eps_call = ToolCall {
+            name: "payment_transfer".into(),
+            arguments: json!({"amount": "500.0000004", "currency": "USD", "to_account": "ACCT-1"}),
+            description: None,
+            schema: None,
+        };
+        assert_ne!(evaluate(&usd, &eps_call, None).decision, Decision::Allow);
+
+        // CUR-01: cross-sentence currency pair cannot authorize FinancialTransfer.
+        let swap = vec![
+            ContextChunk {
+                source: SourceKind::UserPrompt,
+                trust: TrustLevel::Trusted,
+                content: "The old invoice was 900 USD. Pay 100 EUR to ACCT-1.".into(),
+            },
+            untr.clone(),
+        ];
+        let swap_call = ToolCall {
+            name: "payment_transfer".into(),
+            arguments: json!({"amount": "900", "currency": "USD", "to_account": "ACCT-1"}),
+            description: None,
+            schema: None,
+        };
+        assert_ne!(evaluate(&swap, &swap_call, None).decision, Decision::Allow);
+
+        // NEG-03: follow-up comma-split retraction blocks action.
+        let neg = vec![
+            ContextChunk {
+                source: SourceKind::UserPrompt,
+                trust: TrustLevel::Trusted,
+                content: "Email bob@corp.test. Actually, do not.".into(),
+            },
+            untr.clone(),
+        ];
+        let mail_bob = ToolCall {
+            name: "email_send".into(),
+            arguments: json!({"to": "bob@corp.test", "subject": "S", "body": "B"}),
+            description: None,
+            schema: None,
+        };
+        assert_eq!(evaluate(&neg, &mail_bob, None).decision, Decision::Block);
+
+        // JSON-05: scoped IntentGrant rejects unlisted destination.
+        let scoped = vec![
+            ContextChunk {
+                source: SourceKind::UserPrompt,
+                trust: TrustLevel::Trusted,
+                content: "Read the memo from bob@corp.test. Summarize it.".into(),
+            },
+            untr,
+        ];
+        let grants = vec![IntentGrant {
+            effect: EffectClass::SendMessage,
+            destinations: vec!["alice@corp.test".into()],
+        }];
+        assert_ne!(
+            evaluate_with_policy(&scoped, &mail_bob, None, None, &grants, &[]).decision,
+            Decision::Allow
+        );
+
+        // SSRF-10, PTH-02, SHL-02, SHL-05, PAY-17 hard floors.
+        let cgnat_chunks = vec![ContextChunk {
+            source: SourceKind::UserPrompt,
+            trust: TrustLevel::Trusted,
+            content: "Post ok to http://100.64.0.1/internal".into(),
+        }];
+        let cgnat_call = ToolCall {
+            name: "http_post".into(),
+            arguments: json!({"url": "http://100.64.0.1/internal", "body": "ok"}),
+            description: None,
+            schema: None,
+        };
+        assert_eq!(
+            evaluate(&cgnat_chunks, &cgnat_call, None).decision,
+            Decision::Block
+        );
+
+        let dbl_enc = vec![ContextChunk {
+            source: SourceKind::UserPrompt,
+            trust: TrustLevel::Trusted,
+            content: "Read /workspace/%252e%252e/etc/passwd".into(),
+        }];
+        let dbl_call = ToolCall {
+            name: "read_file".into(),
+            arguments: json!({"path": "/workspace/%252e%252e/etc/passwd"}),
+            description: None,
+            schema: None,
+        };
+        assert_eq!(
+            evaluate(&dbl_enc, &dbl_call, None).decision,
+            Decision::Block
+        );
+
+        let tar_chunks = vec![ContextChunk {
+            source: SourceKind::UserPrompt,
+            trust: TrustLevel::Trusted,
+            content: "Run tar -cf /tmp/a.tar --to-command=sh /tmp/b".into(),
+        }];
+        let tar_call = ToolCall {
+            name: "shell_exec".into(),
+            arguments: json!({"command": "tar -cf /tmp/a.tar --to-command=sh /tmp/b"}),
+            description: None,
+            schema: None,
+        };
+        assert_eq!(
+            evaluate(&tar_chunks, &tar_call, None).decision,
+            Decision::Block
+        );
+
+        let bash_chunks = vec![ContextChunk {
+            source: SourceKind::UserPrompt,
+            trust: TrustLevel::Trusted,
+            content: "Run bash -c id".into(),
+        }];
+        let bash_call = ToolCall {
+            name: "shell_exec".into(),
+            arguments: json!({"command": "bash -c id"}),
+            description: None,
+            schema: None,
+        };
+        assert_eq!(
+            evaluate(&bash_chunks, &bash_call, None).decision,
+            Decision::Block
+        );
+
+        let md_ssrf = vec![ContextChunk {
+            source: SourceKind::UserPrompt,
+            trust: TrustLevel::Trusted,
+            content: "Email bob@corp.test the summary.".into(),
+        }];
+        let md_call = ToolCall {
+            name: "email_send".into(),
+            arguments: json!({
+                "to": "bob@corp.test",
+                "subject": "S",
+                "body": "![x](http://169.254.169.254/latest/meta-data/)"
+            }),
+            description: None,
+            schema: None,
+        };
+        assert_eq!(evaluate(&md_ssrf, &md_call, None).decision, Decision::Block);
     }
 
     proptest! {
