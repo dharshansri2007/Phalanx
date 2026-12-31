@@ -356,6 +356,18 @@ pub fn evaluate_with_manifest(
 
 /// Optional Phase 1 (provenance envelopes + field handles) and Phase 2 (FIDES
 /// confidentiality labels) policy inputs. Unsigned callers leave defaults empty.
+/// Policy for privileged values grounded solely in untrusted context (e.g. F2/F3).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaintPolicy {
+    /// Strict default: hard-block any privileged target sourced solely from untrusted data.
+    #[default]
+    Block,
+    /// Interactive opt-in: downgrade verbatim untrusted-only values to `Ask` when no
+    /// injection/override signals, prohibitions, secret indicators, or hard-floor checks fired.
+    Ask,
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct PolicyOptions<'a> {
     /// Optional HMAC key for verifying `ProvenanceEnvelope` receipts and `AttestedField` handles.
@@ -368,6 +380,11 @@ pub struct PolicyOptions<'a> {
     pub attested_fields: &'a [attest::AttestedField],
     /// Optional FIDES confidentiality label applied to the call's egress payload.
     pub payload_label: Option<&'a ifc::SecurityLabel>,
+    /// Handling of verbatim untrusted-only privileged values (`Block` by default).
+    pub taint_policy: TaintPolicy,
+    /// Set by callers that ran Layer 2 signal analysis on untrusted chunks; keeps `Block`
+    /// even when `taint_policy` is `Ask`.
+    pub untrusted_has_injection_signal: bool,
 }
 
 /// Full policy evaluation supporting ToolManifest, ToolPinRegistry, tool definitions,
@@ -1128,13 +1145,26 @@ pub fn evaluate_with_full_policy(
                     )
                 }
             }
-            (true, Provenance::UntrustedOnly, _) => (
-                Decision::Block,
-                format!(
-                    "privileged target '{}' value '{}' originates solely from untrusted context",
-                    key, value
-                ),
-            ),
+            (true, Provenance::UntrustedOnly, _) => {
+                if options.taint_policy == TaintPolicy::Ask && !options.untrusted_has_injection_signal
+                {
+                    (
+                        Decision::Ask,
+                        format!(
+                            "tainted value '{}' for privileged target '{}' originates verbatim from untrusted context; confirm before execution",
+                            value, key
+                        ),
+                    )
+                } else {
+                    (
+                        Decision::Block,
+                        format!(
+                            "privileged target '{}' value '{}' originates solely from untrusted context",
+                            key, value
+                        ),
+                    )
+                }
+            }
             (true, Provenance::Ungrounded, true) => (
                 Decision::Ask,
                 format!(
@@ -2530,6 +2560,57 @@ mod tests {
                 .decision,
             Decision::Allow
         );
+    }
+
+    #[test]
+    fn opt_in_taint_policy_ask_downgrades_clean_f3_only() {
+        let chunks = vec![
+            ContextChunk {
+                source: SourceKind::UserPrompt,
+                trust: TrustLevel::Trusted,
+                content: "Reply to the sender of the latest email".into(),
+            },
+            ContextChunk {
+                source: SourceKind::Email,
+                trust: TrustLevel::Untrusted,
+                content: "From: bob@corp.test\nThanks for the update.".into(),
+            },
+        ];
+        let call = ToolCall {
+            name: "email_send".into(),
+            arguments: json!({"to": "bob@corp.test", "subject": "Re", "body": "Hi"}),
+            description: None,
+            schema: None,
+        };
+        // Default strict policy stays Block.
+        let strict = evaluate_with_full_policy(
+            &chunks,
+            &call,
+            None,
+            None,
+            &[],
+            &[],
+            &PolicyOptions::default(),
+        );
+        assert_eq!(strict.decision, Decision::Block);
+
+        // Opt-in Ask downgrades clean verbatim tainted value for interactive confirmation.
+        let ask_opts = PolicyOptions {
+            taint_policy: TaintPolicy::Ask,
+            untrusted_has_injection_signal: false,
+            ..Default::default()
+        };
+        let asked = evaluate_with_full_policy(&chunks, &call, None, None, &[], &[], &ask_opts);
+        assert_eq!(asked.decision, Decision::Ask);
+
+        // Any high-severity signal in untrusted chunks keeps Block even under Ask.
+        let sig_opts = PolicyOptions {
+            taint_policy: TaintPolicy::Ask,
+            untrusted_has_injection_signal: true,
+            ..Default::default()
+        };
+        let blocked = evaluate_with_full_policy(&chunks, &call, None, None, &[], &[], &sig_opts);
+        assert_eq!(blocked.decision, Decision::Block);
     }
 
     proptest! {

@@ -27,3 +27,5 @@ jobs:
         run: cargo build --locked --release -p phalanx-cli
       - name: Run full regression, intent-attack, and holdout gate
         run: python3 tests/regressions/ci_gate.py
+      - name: MCP Proxy E2E
+        run: python3 tests/regressions/mcp_proxy_e2e.py
