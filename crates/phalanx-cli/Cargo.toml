@@ -11,6 +11,7 @@ path = "src/main.rs"
 [dependencies]
 phalanx-norm = { path = "../phalanx-norm" }
 phalanx-guard = { path = "../phalanx-guard" }
+phalanx-runtime = { path = "../phalanx-runtime" }
 phalanx-signals = { path = "../phalanx-signals" }
 serde.workspace = true
 serde_json.workspace = true
