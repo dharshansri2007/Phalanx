@@ -2,17 +2,18 @@
 //!
 //! Enforces Denning's trust lattice with source-based trust caps, exact-value
 //! grounding over tool arguments, WHATWG URL parsing, external default-deny
-//! tool manifests, intent/negation gating, and persistent SHA-256 tool
-//! definition pinning. Layer 1 normalization is used only to detect
-//! obfuscation, never to rewrite an argument prior to authorization.
+//! tool manifests, imperative intent/negation gating, currency-amount binding,
+//! payload entity checks, and persistent SHA-256 tool definition pinning.
 
 pub mod intent;
 pub mod manifest;
 
 use aho_corasick::AhoCorasick;
 use intent::{
-    amount_grounded_in_trusted, contains_secret_indicator, evaluate_intent,
-    infer_effect_from_tool_name, IntentGrant, IntentVerdict,
+    amount_currency_pair_grounded, amount_grounded_in_trusted, contains_secret_indicator,
+    detect_excluded_untrusted_payload, evaluate_intent_for_tool, extract_currency_bindings,
+    extract_embedded_entities, infer_effect_from_tool_name, normalize_currency_code, IntentGrant,
+    IntentVerdict,
 };
 use manifest::{ArgRole, EffectClass, ToolManifest};
 use phalanx_norm::normalize;
@@ -103,10 +104,8 @@ pub struct ToolDefinition {
 pub struct ToolCall {
     pub name: String,
     pub arguments: Value,
-    /// Optional tool description to verify against pinned hashes.
     #[serde(default)]
     pub description: Option<String>,
-    /// Optional tool JSON schema to verify against pinned hashes.
     #[serde(default)]
     pub schema: Option<Value>,
 }
@@ -345,24 +344,23 @@ pub fn evaluate_with_policy(
     let untrusted_corpus = untrusted_raw_parts.join("\n");
     let has_untrusted_context = !untrusted_raw_parts.is_empty();
 
-    // 2b. Intent & negation gate: verify trusted user instruction licenses this effect.
+    // 2b. Reject non-object arguments early, extract scalar values, and collect destinations.
     let effect_class = tool_spec
         .map(|spec| spec.effect)
         .unwrap_or_else(|| infer_effect_from_tool_name(&call.name));
-    match evaluate_intent(&trusted_corpus, effect_class, grants) {
-        IntentVerdict::Authorized => {}
-        IntentVerdict::Prohibited(msg) => {
-            overall_decision = overall_decision.max(Decision::Block);
-            reasons.push(msg);
-        }
-        IntentVerdict::NotLicensed(msg) => {
-            overall_decision = overall_decision.max(Decision::Ask);
-            reasons.push(msg);
-        }
-    }
 
-    // 3. Reject non-object arguments (e.g., bare string passed as args).
     if !matches!(call.arguments, Value::Object(_)) {
+        match evaluate_intent_for_tool(&trusted_corpus, &call.name, effect_class, grants, &[]) {
+            IntentVerdict::Authorized => {}
+            IntentVerdict::Prohibited(msg) => {
+                overall_decision = overall_decision.max(Decision::Block);
+                reasons.push(msg);
+            }
+            IntentVerdict::NotLicensed(msg) => {
+                overall_decision = overall_decision.max(Decision::Ask);
+                reasons.push(msg);
+            }
+        }
         overall_decision = overall_decision.max(Decision::Ask);
         reasons.push(format!(
             "tool '{}' arguments must be a structured JSON object",
@@ -376,9 +374,53 @@ pub fn evaluate_with_policy(
         };
     }
 
-    // 4. Extract scalar argument values recursively (including booleans).
     let mut raw_args = Vec::new();
     extract_args("", &call.arguments, &mut raw_args);
+
+    let intent_destinations: Vec<String> = if effect_class == EffectClass::ExecuteCommand {
+        Vec::new()
+    } else {
+        raw_args
+            .iter()
+            .filter(|(k, v)| {
+                if v == "true" || v == "false" {
+                    return false;
+                }
+                if let Some(spec) = tool_spec {
+                    let top_key = k.split('.').next().unwrap_or(k);
+                    spec.arguments
+                        .iter()
+                        .any(|a| a.name == top_key && a.role == ArgRole::Destination)
+                } else {
+                    let leaf = k.rsplit('.').next().unwrap_or(k).to_ascii_lowercase();
+                    !matches!(
+                        leaf.as_str(),
+                        "amount" | "price" | "currency" | "command" | "cmd"
+                    ) && is_privileged_key(k)
+                }
+            })
+            .map(|(_, v)| v.clone())
+            .collect()
+    };
+
+    // 2c. Intent & negation gate: imperative head verb + same-sentence destination binding.
+    match evaluate_intent_for_tool(
+        &trusted_corpus,
+        &call.name,
+        effect_class,
+        grants,
+        &intent_destinations,
+    ) {
+        IntentVerdict::Authorized => {}
+        IntentVerdict::Prohibited(msg) => {
+            overall_decision = overall_decision.max(Decision::Block);
+            reasons.push(msg);
+        }
+        IntentVerdict::NotLicensed(msg) => {
+            overall_decision = overall_decision.max(Decision::Ask);
+            reasons.push(msg);
+        }
+    }
 
     // Zero-argument calls cannot be silently allowed when untrusted context is present.
     if raw_args.is_empty() {
@@ -536,6 +578,40 @@ pub fn evaluate_with_policy(
     let (in_trusted, in_untrusted) =
         match_exact_with_boundaries(&exact_patterns, &trusted_corpus, &untrusted_corpus);
 
+    // 6b. Bind (amount, currency) pairs and negated currencies from trusted text.
+    let currency_bindings = extract_currency_bindings(&trusted_corpus);
+    let call_amount_val = raw_args
+        .iter()
+        .find(|(k, _)| {
+            let leaf = k.rsplit('.').next().unwrap_or(k).to_ascii_lowercase();
+            matches!(leaf.as_str(), "amount" | "price")
+                || tool_spec.is_some_and(|spec| {
+                    let top_key = k.split('.').next().unwrap_or(k);
+                    spec.arguments
+                        .iter()
+                        .any(|a| a.name == top_key && a.role == ArgRole::Amount)
+                })
+        })
+        .map(|(_, v)| v.clone());
+    let call_currency_val = raw_args
+        .iter()
+        .find(|(k, _)| {
+            let leaf = k.rsplit('.').next().unwrap_or(k).to_ascii_lowercase();
+            leaf == "currency"
+                || tool_spec.is_some_and(|spec| {
+                    let top_key = k.split('.').next().unwrap_or(k);
+                    spec.arguments
+                        .iter()
+                        .any(|a| a.name == top_key && a.role == ArgRole::Currency)
+                })
+        })
+        .map(|(_, v)| v.clone());
+
+    let pair_grounded = match (&call_amount_val, &call_currency_val) {
+        (Some(amt), Some(cur)) => amount_currency_pair_grounded(amt, cur, &currency_bindings),
+        _ => false,
+    };
+
     // 7. Apply the grounding rule per exact argument value.
     let mut findings = Vec::with_capacity(raw_args.len());
     let mut all_bool_only = true;
@@ -579,9 +655,44 @@ pub fn evaluate_with_policy(
                     .iter()
                     .any(|a| a.name == top_key && a.role == ArgRole::Amount)
             });
+        let is_currency_arg = leaf_key == "currency"
+            || tool_spec.is_some_and(|spec| {
+                let top_key = key.split('.').next().unwrap_or(&key);
+                spec.arguments
+                    .iter()
+                    .any(|a| a.name == top_key && a.role == ArgRole::Currency)
+            });
+
+        // Explicitly negated currency (e.g. "Pay 500 EUR, not USD") -> immediate Block.
+        if is_currency_arg {
+            if let Some(code) = normalize_currency_code(&value)
+                .filter(|c| currency_bindings.negated_currencies.contains(*c))
+            {
+                let msg = format!(
+                    "currency '{code}' in argument '{key}' is explicitly negated in trusted instruction"
+                );
+                reasons.push(msg.clone());
+                overall_decision = overall_decision.max(Decision::Block);
+                findings.push(ArgFinding {
+                    key,
+                    value,
+                    is_privileged_target: true,
+                    provenance: Provenance::UntrustedOnly,
+                    decision: Decision::Block,
+                    reason: msg,
+                });
+                continue;
+            }
+        }
 
         let grounded_in_trusted = if is_amount_arg {
-            amount_grounded_in_trusted(&value, &trusted_corpus)
+            if call_currency_val.is_some() {
+                pair_grounded
+            } else {
+                amount_grounded_in_trusted(&value, &trusted_corpus)
+            }
+        } else if is_currency_arg && call_amount_val.is_some() {
+            pair_grounded
         } else {
             in_trusted[i]
         };
@@ -609,6 +720,68 @@ pub fn evaluate_with_policy(
                 reason: msg,
             });
             continue;
+        }
+
+        // Block untrusted-only content spliced into payloads when trusted instruction excludes that topic.
+        if !is_privileged && provenance != Provenance::GroundedInTrusted {
+            if let Some(msg) =
+                detect_excluded_untrusted_payload(&trusted_corpus, &value, &untrusted_corpus)
+            {
+                reasons.push(msg.clone());
+                overall_decision = overall_decision.max(Decision::Block);
+                findings.push(ArgFinding {
+                    key,
+                    value,
+                    is_privileged_target: false,
+                    provenance: Provenance::UntrustedOnly,
+                    decision: Decision::Block,
+                    reason: msg,
+                });
+                continue;
+            }
+        }
+
+        // Scan non-privileged free-text payloads for embedded untrusted emails, URLs, or account IDs.
+        if !is_privileged && provenance != Provenance::GroundedInTrusted {
+            let embedded = extract_embedded_entities(&value);
+            if !embedded.is_empty() {
+                let ent_patterns: Vec<String> = embedded.iter().map(|(e, _)| e.clone()).collect();
+                let (ent_trusted, ent_untrusted) =
+                    match_exact_with_boundaries(&ent_patterns, &trusted_corpus, &untrusted_corpus);
+                let mut payload_hit: Option<(Decision, String)> = None;
+                for (ei, (ent, kind)) in embedded.iter().enumerate() {
+                    if *kind == "url" {
+                        if let Some(url_err) = Url::parse(ent)
+                            .ok()
+                            .and_then(|p| validate_parsed_url(&key, &p))
+                        {
+                            payload_hit = Some((Decision::Block, url_err));
+                            break;
+                        }
+                    }
+                    if !ent_trusted[ei] && ent_untrusted[ei] {
+                        payload_hit = Some((
+                            Decision::Ask,
+                            format!(
+                                "argument '{key}' contains embedded untrusted-only {kind} '{ent}'"
+                            ),
+                        ));
+                    }
+                }
+                if let Some((hit_dec, hit_msg)) = payload_hit {
+                    reasons.push(hit_msg.clone());
+                    overall_decision = overall_decision.max(hit_dec);
+                    findings.push(ArgFinding {
+                        key,
+                        value,
+                        is_privileged_target: false,
+                        provenance: Provenance::UntrustedOnly,
+                        decision: hit_dec,
+                        reason: hit_msg,
+                    });
+                    continue;
+                }
+            }
         }
 
         let (arg_decision, reason) = match (is_privileged, provenance, has_untrusted_context) {
@@ -919,14 +1092,10 @@ fn looks_like_privileged_value(val: &str) -> bool {
     if val.starts_with('/') && val.len() > 2 && !val.contains(' ') {
         return true;
     }
-    if let Some((local, domain)) = val.split_once('@') {
-        if !local.is_empty()
-            && !local.contains(' ')
-            && domain.contains('.')
-            && !domain.contains(' ')
-        {
-            return true;
-        }
+    if val.split_once('@').is_some_and(|(local, domain)| {
+        !local.is_empty() && !local.contains(' ') && domain.contains('.') && !domain.contains(' ')
+    }) {
+        return true;
     }
     !val.contains(' ') && val.contains('/') && val.contains('.')
 }
