@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, feat/v2-rust-guard]
+    branches: [main, "feat/**", "fix/**"]
   pull_request:
 
 env:
@@ -25,5 +25,5 @@ jobs:
         run: cargo test --locked --workspace
       - name: Build release binary (locked)
         run: cargo build --locked --release -p phalanx-cli
-      - name: Run audit regression gate (A1-A18 + fail-closed checks)
+      - name: Run full regression, intent-attack, and holdout gate
         run: python3 tests/regressions/ci_gate.py

@@ -77,10 +77,106 @@ struct PriorSession {
     context: Vec<InputChunk>,
 }
 
+fn deserialize_no_dup_keys<'de, D>(deserializer: D) -> Result<Value, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct StrictValueVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for StrictValueVisitor {
+        type Value = Value;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("any valid JSON value without duplicate object keys")
+        }
+
+        fn visit_bool<E>(self, v: bool) -> Result<Value, E> {
+            Ok(Value::Bool(v))
+        }
+
+        fn visit_i64<E>(self, v: i64) -> Result<Value, E> {
+            Ok(Value::Number(v.into()))
+        }
+
+        fn visit_u64<E>(self, v: u64) -> Result<Value, E> {
+            Ok(Value::Number(v.into()))
+        }
+
+        fn visit_f64<E>(self, v: f64) -> Result<Value, E>
+        where
+            E: serde::de::Error,
+        {
+            serde_json::Number::from_f64(v)
+                .map(Value::Number)
+                .ok_or_else(|| E::custom("non-finite float in JSON"))
+        }
+
+        fn visit_str<E>(self, v: &str) -> Result<Value, E> {
+            Ok(Value::String(v.to_owned()))
+        }
+
+        fn visit_string<E>(self, v: String) -> Result<Value, E> {
+            Ok(Value::String(v))
+        }
+
+        fn visit_none<E>(self) -> Result<Value, E> {
+            Ok(Value::Null)
+        }
+
+        fn visit_unit<E>(self) -> Result<Value, E> {
+            Ok(Value::Null)
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> Result<Value, A::Error>
+        where
+            A: serde::de::SeqAccess<'de>,
+        {
+            let mut vec = Vec::new();
+            while let Some(elem) = seq.next_element_seed(StrictValueSeed)? {
+                vec.push(elem);
+            }
+            Ok(Value::Array(vec))
+        }
+
+        fn visit_map<A>(self, mut map: A) -> Result<Value, A::Error>
+        where
+            A: serde::de::MapAccess<'de>,
+        {
+            let mut out = serde_json::Map::new();
+            while let Some(key) = map.next_key::<String>()? {
+                if out.contains_key(&key) {
+                    return Err(serde::de::Error::custom(format!(
+                        "duplicate key `{key}` in JSON object"
+                    )));
+                }
+                let val = map.next_value_seed(StrictValueSeed)?;
+                out.insert(key, val);
+            }
+            Ok(Value::Object(out))
+        }
+    }
+
+    struct StrictValueSeed;
+
+    impl<'de> serde::de::DeserializeSeed<'de> for StrictValueSeed {
+        type Value = Value;
+
+        fn deserialize<D2>(self, deserializer: D2) -> Result<Value, D2::Error>
+        where
+            D2: serde::Deserializer<'de>,
+        {
+            deserializer.deserialize_any(StrictValueVisitor)
+        }
+    }
+
+    deserializer.deserialize_any(StrictValueVisitor)
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ProposedCall {
     tool: String,
+    #[serde(deserialize_with = "deserialize_no_dup_keys")]
     args: Value,
     #[serde(default)]
     description: Option<String>,
