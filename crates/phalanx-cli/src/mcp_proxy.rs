@@ -1,17 +1,20 @@
 //! Drop-in MCP stdio JSON-RPC 2.0 security proxy (`phalanx mcp-proxy`).
 //!
-//! - Stdout carries strictly single-line UTF-8 JSON-RPC 2.0 frames (logs go to stderr).
-//! - Rejects duplicate JSON keys at any depth before forwarding `tools/call`.
-//! - Intercepts `tools/list` responses for TOFU or strict SHA-256 pinning and
-//!   optional `--strict-tools` description screening; poisoned tools stay blocked
-//!   for the remainder of the session.
-//! - Uses reverse-DNS `_meta` keys (`dev.phalanx/user_instruction`,
-//!   `dev.phalanx/context`, `dev.phalanx/grants`, `dev.phalanx/attested_fields`).
+//! Security guarantees:
+//! - Rejects JSON-RPC batch arrays and non-object frames (`-32600`).
+//! - Rejects duplicate JSON object keys at any nesting depth (`-32700`).
+//! - Strips all `dev.phalanx/*` `_meta` keys before forwarding to the server.
+//! - Fails closed on side-effecting tools when `_meta["dev.phalanx/user_instruction"]`
+//!   is absent (plain MCP clients may only run clean `ReadOnly` calls passing
+//!   manifest, pin, path, and SSRF checks).
+//! - Inspects every downstream message containing `result.tools` (immune to
+//!   `7` vs `7.0` ID mismatches and interleaved server requests) and recursively
+//!   screens all strings in `description` and `inputSchema` under `--strict-tools`.
 
 use phalanx_guard::attest::{AttestedField, ProvenanceEnvelope};
 use phalanx_guard::ifc::SecurityLabel;
-use phalanx_guard::intent::IntentGrant;
-use phalanx_guard::manifest::ToolManifest;
+use phalanx_guard::intent::{infer_effect_from_tool_name, IntentGrant};
+use phalanx_guard::manifest::{EffectClass, ToolManifest};
 use phalanx_guard::{
     deserialize_no_dup_keys, evaluate_with_full_policy, ContextChunk, Decision, PolicyOptions,
     SourceKind, TaintPolicy, ToolCall, ToolDefinition, ToolPinRegistry, TrustLevel,
@@ -80,10 +83,25 @@ fn map_trust(raw: &str) -> TrustLevel {
     }
 }
 
+/// Normalize JSON-RPC IDs so `7` and `7.0` produce identical keys.
 fn id_key(id: &Value) -> Option<String> {
     match id {
         Value::String(s) => Some(format!("s:{s}")),
-        Value::Number(n) => Some(format!("n:{n}")),
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Some(format!("n:{i}"))
+            } else if let Some(u) = n.as_u64() {
+                Some(format!("n:{u}"))
+            } else if let Some(f) = n.as_f64() {
+                if f.is_finite() && f.fract() == 0.0 {
+                    Some(format!("n:{}", f as i128))
+                } else {
+                    Some(format!("f:{f}"))
+                }
+            } else {
+                None
+            }
+        }
         _ => None,
     }
 }
@@ -138,6 +156,45 @@ fn parse_strict_jsonrpc_line(line: &str) -> Result<Value, String> {
     Ok(val)
 }
 
+/// Recursively screen every string inside a tool definition (description, title,
+/// inputSchema property descriptions, annotations, etc.) for injection signals.
+fn screen_value_strings(val: &Value, path: &str, hits: &mut Vec<String>) {
+    match val {
+        Value::String(s) => {
+            if analyze_text(s).has_high_severity() {
+                hits.push(format!("{path} triggered high-severity injection signals"));
+            }
+        }
+        Value::Array(arr) => {
+            for (i, item) in arr.iter().enumerate() {
+                screen_value_strings(item, &format!("{path}[{i}]"), hits);
+            }
+        }
+        Value::Object(map) => {
+            for (k, v) in map {
+                screen_value_strings(v, &format!("{path}.{k}"), hits);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Strip private `dev.phalanx/*` metadata before forwarding a JSON-RPC call downstream.
+fn strip_phalanx_meta(msg: &mut Value) {
+    if let Some(params) = msg.get_mut("params").and_then(Value::as_object_mut) {
+        let remove_meta = if let Some(meta) = params.get_mut("_meta").and_then(Value::as_object_mut)
+        {
+            meta.retain(|k, _| !k.starts_with("dev.phalanx/"));
+            meta.is_empty()
+        } else {
+            false
+        };
+        if remove_meta {
+            params.remove("_meta");
+        }
+    }
+}
+
 fn inspect_tools_list_response(
     msg: &Value,
     pins: &Mutex<ToolPinRegistry>,
@@ -173,14 +230,16 @@ fn inspect_tools_list_response(
             .unwrap_or("");
         let schema = tool.get("inputSchema").cloned().unwrap_or(Value::Null);
 
-        if strict_tools && analyze_text(description).has_high_severity() {
-            if let Ok(mut p) = poisoned.lock() {
-                p.insert(name.to_string());
+        if strict_tools {
+            let mut screen_hits = Vec::new();
+            screen_value_strings(tool, &format!("tool '{name}'"), &mut screen_hits);
+            if !screen_hits.is_empty() {
+                if let Ok(mut p) = poisoned.lock() {
+                    p.insert(name.to_string());
+                }
+                violations.extend(screen_hits);
+                continue;
             }
-            violations.push(format!(
-                "tool '{name}' description triggered high-severity injection signals"
-            ));
-            continue;
         }
 
         let def = ToolDefinition {
@@ -417,12 +476,12 @@ fn evaluate_tools_call(
         return Ok(());
     }
 
-    // Standard MCP client mode (no dev.phalanx/* context): enforce all hard-floor
-    // blocks, pin failures, and manifest violations without breaking benign calls.
+    // Standard MCP client mode (no dev.phalanx/* context):
+    // 1. Enforce all hard-floor blocks, manifest declarations, and pin status.
     if report.decision == Decision::Block {
         return Err((Decision::Block, report.reasons, tool_name.to_string()));
     }
-    if let Some(ref m) = cfg.manifest {
+    let effect_class = if let Some(ref m) = cfg.manifest {
         match m.get_tool(tool_name) {
             None => {
                 return Err((
@@ -438,9 +497,12 @@ fn evaluate_tools_call(
                 if !viols.is_empty() {
                     return Err((Decision::Ask, viols, tool_name.to_string()));
                 }
+                spec.effect
             }
         }
-    }
+    } else {
+        infer_effect_from_tool_name(tool_name)
+    };
     if let Some(reg) = active_pins {
         if !reg.is_pinned(tool_name) && !cfg.tofu_pin {
             return Err((
@@ -450,21 +512,20 @@ fn evaluate_tools_call(
             ));
         }
     }
-    if !cfg.allow_ask {
-        // Also escalate ungrounded call-level secret indicators even without context.
-        let secret_hits: Vec<String> = report
-            .findings
-            .iter()
-            .filter(|f| f.decision == Decision::Block)
-            .map(|f| f.reason.clone())
-            .collect();
-        if !secret_hits.is_empty() {
-            return Err((Decision::Block, secret_hits, tool_name.to_string()));
-        }
+
+    // 2. Fail closed on side-effecting tools when no trusted user instruction context is present.
+    if effect_class != EffectClass::ReadOnly && !cfg.allow_ask {
+        return Err((
+            Decision::Ask,
+            vec![format!(
+                "side-effecting tool '{tool_name}' ({effect_class:?}) requires _meta[\"dev.phalanx/user_instruction\"] context (fail-closed without context)"
+            )],
+            tool_name.to_string(),
+        ));
     }
 
     eprintln!(
-        "[phalanx mcp-proxy] allow (hard-floor mode, no dev.phalanx/user_instruction) -> {tool_name}"
+        "[phalanx mcp-proxy] allow (read-only hard-floor mode, no dev.phalanx/user_instruction) -> {tool_name}"
     );
     Ok(())
 }
@@ -518,17 +579,31 @@ pub fn run_mcp_proxy(cfg: McpProxyConfig) -> ExitCode {
             if line.trim().is_empty() {
                 continue;
             }
-            let Ok(msg) = serde_json::from_str::<Value>(&line) else {
-                eprintln!("[phalanx mcp-proxy] dropped non-JSON line from downstream server");
+            let Ok(msg) = parse_strict_jsonrpc_line(&line) else {
+                eprintln!(
+                    "[phalanx mcp-proxy] dropped invalid/dup-key JSON line from downstream server"
+                );
                 continue;
             };
+            if !msg.is_object() {
+                eprintln!("[phalanx mcp-proxy] dropped non-object/batch JSON frame from downstream server");
+                continue;
+            }
 
-            let matched_method = msg
-                .get("id")
-                .and_then(id_key)
-                .and_then(|k| pending_bg.lock().ok().and_then(|mut m| m.remove(&k)));
+            // Only responses (no `method` field) may consume a pending client request ID.
+            let is_response = msg.get("method").is_none()
+                && (msg.get("result").is_some() || msg.get("error").is_some());
+            let matched_method = if is_response {
+                msg.get("id")
+                    .and_then(id_key)
+                    .and_then(|k| pending_bg.lock().ok().and_then(|mut m| m.remove(&k)))
+            } else {
+                None
+            };
 
-            if matched_method.as_deref() == Some("tools/list") {
+            let has_tools_payload = msg.get("result").and_then(|r| r.get("tools")).is_some();
+
+            if matched_method.as_deref() == Some("tools/list") || has_tools_payload {
                 if let Err((err_msg, viols)) = inspect_tools_list_response(
                     &msg,
                     &pins_bg,
@@ -566,7 +641,7 @@ pub fn run_mcp_proxy(cfg: McpProxyConfig) -> ExitCode {
         if line.trim().is_empty() {
             continue;
         }
-        let msg = match parse_strict_jsonrpc_line(&line) {
+        let mut msg = match parse_strict_jsonrpc_line(&line) {
             Ok(v) => v,
             Err(e) => {
                 eprintln!("[phalanx mcp-proxy] rejected malformed/dup-key client frame: {e}");
@@ -580,6 +655,17 @@ pub fn run_mcp_proxy(cfg: McpProxyConfig) -> ExitCode {
                 continue;
             }
         };
+        if !msg.is_object() {
+            eprintln!("[phalanx mcp-proxy] rejected non-object/batch client JSON-RPC frame");
+            let err = jsonrpc_error(
+                Value::Null,
+                -32600,
+                "Phalanx rejected non-object JSON-RPC frame (batch arrays are disallowed)",
+                Some(json!({"guard": "phalanx", "decision": "block"})),
+            );
+            write_json_line(&out_writer, &err);
+            continue;
+        }
 
         let method = msg
             .get("method")
@@ -616,6 +702,8 @@ pub fn run_mcp_proxy(cfg: McpProxyConfig) -> ExitCode {
                 }
                 continue;
             }
+            // Strip private dev.phalanx/* context/MACs before forwarding to downstream server.
+            strip_phalanx_meta(&mut msg);
         }
 
         if let Some(ref id) = id_opt {

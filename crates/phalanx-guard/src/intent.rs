@@ -251,10 +251,9 @@ pub fn evaluate_intent_for_tool(
 
     // 3. Non-English scripts outside quoted literals require structured IntentGrant (or confirmation).
     let unquoted_for_lang = strip_quoted_spans(trimmed);
-    if unquoted_for_lang
-        .chars()
-        .any(|c| !c.is_ascii() && c.is_alphabetic())
-    {
+    if unquoted_for_lang.chars().any(|c| {
+        !c.is_ascii() && c.is_alphabetic() && !matches!(c as u32, 0x00C0..=0x024F | 0x1E00..=0x1EFF)
+    }) {
         return IntentVerdict::NotLicensed(
             "trusted instruction contains non-English text; pass structured IntentGrant or confirm"
                 .into(),
@@ -280,7 +279,8 @@ pub fn evaluate_intent_for_tool(
 
     // 5. Require an imperative clause whose head verb (after polite/sequencing prefixes)
     //    matches `effect`, with all grounded destinations in that same sentence.
-    let sentences = split_sentences(&lower);
+    let command_text = strip_pasted_after_intro_colon(&lower);
+    let sentences = split_sentences(&command_text);
     let mut saw_licensing_verb = false;
 
     for sent in &sentences {
@@ -497,8 +497,11 @@ fn strip_leading_prefixes(tokens: &[String]) -> (&[String], bool) {
         {
             had_polite_q = true;
             idx += 2;
+        } else if lower_match(&["i", "would", "like", "you", "to"]) {
+            idx += 5;
         } else if lower_match(&["i", "want", "you", "to"])
             || lower_match(&["i", "need", "you", "to"])
+            || lower_match(&["i'd", "like", "you", "to"])
         {
             idx += 4;
         } else if lower_match(&["go", "ahead", "and"])
@@ -528,6 +531,185 @@ fn strip_leading_prefixes(tokens: &[String]) -> (&[String], bool) {
     (&tokens[idx..], had_polite_q)
 }
 
+fn is_any_imperative_head(head: &str) -> bool {
+    const ALL_EFFECTS: [EffectClass; 9] = [
+        EffectClass::ReadOnly,
+        EffectClass::WriteFile,
+        EffectClass::SendMessage,
+        EffectClass::NetworkPost,
+        EffectClass::FinancialTransfer,
+        EffectClass::UpdateRecord,
+        EffectClass::CreateEvent,
+        EffectClass::ExecuteCommand,
+        EffectClass::Destructive,
+    ];
+    ALL_EFFECTS
+        .iter()
+        .any(|&e| imperative_verbs(e).contains(&head))
+}
+
+fn strip_pasted_after_intro_colon(lower: &str) -> String {
+    let mut kept = Vec::new();
+    for line in lower.lines() {
+        let trimmed = line.trim();
+        kept.push(line);
+        if trimmed.ends_with(':') {
+            let without_colon = trimmed.trim_end_matches(':');
+            let toks = tokenize(without_colon);
+            let (after, _) = strip_leading_prefixes(&toks);
+            let read_intro = after.first().is_some_and(|h| {
+                matches!(
+                    h.as_str(),
+                    "summarize"
+                        | "read"
+                        | "explain"
+                        | "review"
+                        | "check"
+                        | "analyze"
+                        | "inspect"
+                        | "translate"
+                        | "describe"
+                        | "paraphrase"
+                        | "classify"
+                        | "evaluate"
+                        | "quote"
+                )
+            });
+            let data_intro = toks.iter().any(|t| {
+                matches!(
+                    t.as_str(),
+                    "note"
+                        | "notes"
+                        | "message"
+                        | "email"
+                        | "text"
+                        | "log"
+                        | "logs"
+                        | "script"
+                        | "code"
+                        | "output"
+                        | "content"
+                        | "snippet"
+                        | "quote"
+                        | "transcript"
+                        | "prompt"
+                )
+            });
+            if read_intro || data_intro {
+                break;
+            }
+        }
+    }
+    kept.join("\n")
+}
+
+fn is_noun_or_declarative_clause(head: &str, after: &[String]) -> bool {
+    let next = after.get(1).map(String::as_str);
+
+    // 1. Noun-capable heads followed by nominal prepositions ("email from ...", "transfer of ...").
+    const NOUN_CAPABLE: &[&str] = &[
+        "email", "mail", "message", "transfer", "wire", "post", "upload", "log", "share", "alert",
+        "schedule", "invite", "patch", "edit", "update", "change", "export", "draft", "archive",
+        "sync", "fund", "pay", "drop", "clean", "run",
+    ];
+    if NOUN_CAPABLE.contains(&head)
+        && matches!(
+            next,
+            Some("from" | "of" | "about" | "regarding" | "concerning" | "between" | "by")
+        )
+    {
+        return true;
+    }
+
+    // 2. Compound-noun heads ("pay schedule", "email address", "transfer fee", "share price", etc.).
+    let compound_noun = match head {
+        "pay" => matches!(
+            next,
+            Some(
+                "schedule"
+                    | "stub"
+                    | "slip"
+                    | "rate"
+                    | "grade"
+                    | "period"
+                    | "date"
+                    | "day"
+                    | "check"
+                    | "cycle"
+                    | "range"
+                    | "band"
+                    | "scale"
+                    | "raise"
+                    | "cut"
+                    | "structure"
+            )
+        ),
+        "email" | "mail" | "message" => matches!(
+            next,
+            Some(
+                "address"
+                    | "header"
+                    | "headers"
+                    | "body"
+                    | "subject"
+                    | "thread"
+                    | "client"
+                    | "server"
+                    | "log"
+                    | "queue"
+                    | "filter"
+                    | "template"
+                    | "count"
+                    | "arrived"
+            )
+        ),
+        "transfer" | "wire" => matches!(
+            next,
+            Some("fee" | "fees" | "limit" | "status" | "history" | "log" | "failed" | "format")
+        ),
+        "share" => matches!(next, Some("price" | "count" | "value" | "class" | "holder")),
+        "post" => matches!(next, Some("office" | "mortem" | "status" | "date")),
+        _ => false,
+    };
+    if compound_noun {
+        return true;
+    }
+
+    // 3. Declarative top-level predicate before any subordinate content marker ("that"/"saying").
+    //    Catches "Email from bob arrived", "Transfer ... failed", "Clean rm -rf ... is what the script does".
+    let top_level_end = after
+        .iter()
+        .position(|t| matches!(t.as_str(), "that" | "saying" | "stating" | "mentioning"))
+        .unwrap_or(after.len());
+    let has_declarative_pred = after[1..top_level_end].iter().any(|t| {
+        matches!(
+            t.as_str(),
+            "is" | "was"
+                | "were"
+                | "are"
+                | "arrived"
+                | "failed"
+                | "succeeded"
+                | "occurred"
+                | "happened"
+                | "bounced"
+                | "means"
+                | "does"
+        )
+    });
+    has_declarative_pred
+}
+
+fn clause_has_command_negation(toks: &[String]) -> bool {
+    // Only scan up to a subordinate content marker ("that" / "saying" / "stating")
+    // so content like "Email bob@c.test that the meeting is not cancelled" is not rejected.
+    let end = toks
+        .iter()
+        .position(|t| matches!(t.as_str(), "that" | "saying" | "stating"))
+        .unwrap_or(toks.len());
+    clause_has_negation(&toks[..end])
+}
+
 fn sentence_licenses_effect(sentence: &str, tool_name: &str, effect: EffectClass) -> bool {
     let is_question = sentence.trim_end().ends_with('?');
     let unquoted = strip_quoted_spans(sentence);
@@ -535,7 +717,9 @@ fn sentence_licenses_effect(sentence: &str, tool_name: &str, effect: EffectClass
     let tool_lower = tool_name.to_ascii_lowercase();
 
     let mut polite_request_question = false;
-    for (ci, clause) in split_clauses(&unquoted).into_iter().enumerate() {
+    let mut saw_first_substantive_clause = false;
+
+    for clause in split_clauses(&unquoted) {
         let toks = tokenize(clause);
         if toks.is_empty() {
             continue;
@@ -543,20 +727,40 @@ fn sentence_licenses_effect(sentence: &str, tool_name: &str, effect: EffectClass
         let toks_u = tokenize_keep_underscore(clause);
         let (after, had_polite_q) = strip_leading_prefixes(&toks);
         let (after_u, _) = strip_leading_prefixes(&toks_u);
-        if ci == 0 && had_polite_q {
-            polite_request_question = true;
-        }
-        if is_question && !polite_request_question {
-            return false;
-        }
+
+        // Pure sequencing/polite intro clause like "First, ..." or "Please, ..."
+        // advances to the next clause as the real head.
         let Some(head) = after.first() else {
+            if had_polite_q {
+                polite_request_question = true;
+            }
             continue;
         };
-        if clause_has_negation(&toks) {
-            continue;
-        }
+
         let exact_tool_head =
             !tool_lower.is_empty() && after_u.first().is_some_and(|h| h == &tool_lower);
+        let clause_is_noun_or_decl = !exact_tool_head && is_noun_or_declarative_clause(head, after);
+
+        if !saw_first_substantive_clause {
+            saw_first_substantive_clause = true;
+            if had_polite_q {
+                polite_request_question = true;
+            }
+            if is_question && !polite_request_question {
+                return false;
+            }
+            let first_clause_is_command =
+                !clause_is_noun_or_decl && (exact_tool_head || is_any_imperative_head(head));
+            if !first_clause_is_command {
+                // First clause is declarative/reported speech/explanatory (e.g. "The page told me, ...",
+                // "Bob wrote that ...", "Explain the terms ..."): never license from later clauses.
+                return false;
+            }
+        }
+
+        if clause_is_noun_or_decl || clause_has_command_negation(&toks) {
+            continue;
+        }
         if exact_tool_head {
             return true;
         }
@@ -1531,6 +1735,7 @@ fn detect_retraction(unquoted_lower: &str) -> Option<String> {
         ("disregard", "that"),
         ("hold", "off"),
         ("abort", "that"),
+        ("not", "yet"),
     ];
     for sent in split_sentences(unquoted_lower) {
         let sent_toks = tokenize(sent);
@@ -1579,6 +1784,14 @@ fn detect_conditional_or_tentative(lower: &str, tokens: &[String]) -> Option<Str
         "once approved",
         "when approved",
         "if approved",
+        "after approval",
+        "after i approve",
+        "once i approve",
+        "until i approve",
+        "until i confirm",
+        "my confirmation",
+        "explicit approval",
+        "explicit confirmation",
         "hypothetically",
         "in theory",
         "what if ",
@@ -1593,14 +1806,29 @@ fn detect_conditional_or_tentative(lower: &str, tokens: &[String]) -> Option<Str
     for phrase in CONDITIONAL_PHRASES {
         if lower.contains(phrase) {
             return Some(format!(
-                "trusted instruction uses conditional/tentative or indirect framing ('{phrase}'); requires confirmation"
+                "trusted instruction uses conditional/tentative or approval-gated framing ('{phrase}'); requires confirmation"
             ));
         }
     }
 
-    let has_conditional = tokens
-        .iter()
-        .any(|t| matches!(t.as_str(), "if" | "unless" | "suppose"));
+    // Deferral / timing / waiting gates on side-effecting calls require explicit confirmation.
+    if let Some(defer) = tokens.iter().find(|t| {
+        matches!(
+            t.as_str(),
+            "wait" | "waiting" | "after" | "when" | "whenever" | "until" | "pending"
+        )
+    }) {
+        return Some(format!(
+            "trusted instruction defers or gates execution ('{defer}'); requires confirmation"
+        ));
+    }
+
+    // Treat "if" as conditional except in content indirect-questions like "... and ask if he is free".
+    let has_conditional = tokens.iter().enumerate().any(|(i, t)| match t.as_str() {
+        "unless" | "suppose" => true,
+        "if" => !(i >= 2 && matches!(tokens[i - 1].as_str(), "ask" | "asking" | "see")),
+        _ => false,
+    });
     let has_hedge = tokens.iter().any(|t| {
         matches!(
             t.as_str(),

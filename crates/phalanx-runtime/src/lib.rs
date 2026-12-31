@@ -12,16 +12,19 @@
 //!   tool metadata (separate from free-text body payloads), enforces `check_sink_flow`
 //!   (integrity + confidentiality), and invokes `phalanx_guard` before tool sinks.
 
-use phalanx_guard::attest::{field_path_matches, mint_field, verify_field, AttestedField};
+use phalanx_guard::attest::{
+    field_path_matches, mint_field, sign_chunk, verify_field, AttestedField, ProvenanceEnvelope,
+};
 use phalanx_guard::ifc::{
     check_sink_flow, ContentVariableStore, DeclassificationGrant, IfcViolation, Readers,
     SecurityLabel, VarRef, VariablePreview,
 };
 use phalanx_guard::intent::{infer_effect_from_tool_name, IntentGrant};
+use phalanx_guard::manifest::ArgRole;
 use phalanx_guard::manifest::{EffectClass, ToolManifest};
 use phalanx_guard::{
-    evaluate_with_policy, ContextChunk, Decision, GuardReport, SourceKind, ToolCall,
-    ToolDefinition, ToolPinRegistry, TrustLevel,
+    evaluate_with_full_policy, ContextChunk, Decision, GuardReport, PolicyOptions, SourceKind,
+    ToolCall, ToolDefinition, ToolPinRegistry, TrustLevel,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -294,6 +297,9 @@ pub struct RuntimePolicy<'a> {
     pub pins: Option<&'a ToolPinRegistry>,
     pub grants: &'a [IntentGrant],
     pub tool_definitions: &'a [ToolDefinition],
+    /// Explicit caller-approved declassification policies; planner `Declassify` steps
+    /// must be subsumed by one of these entries or execution fails closed.
+    pub approved_declassifications: &'a [DeclassificationGrant],
     /// When `false`, `Ask` verdicts also halt execution (fail closed).
     pub allow_ask: bool,
 }
@@ -305,6 +311,7 @@ pub struct CamelRuntime {
     fields: BTreeMap<(String, String), AttestedField>,
     handles_by_var: BTreeMap<String, Vec<AttestedField>>,
     observed_chunks: Vec<ContextChunk>,
+    observed_envelopes: Vec<Option<ProvenanceEnvelope>>,
     steps: Vec<StepTrace>,
     next_fragment: u64,
 }
@@ -323,6 +330,7 @@ impl CamelRuntime {
             fields: BTreeMap::new(),
             handles_by_var: BTreeMap::new(),
             observed_chunks: Vec::new(),
+            observed_envelopes: Vec::new(),
             steps: Vec::new(),
             next_fragment: 0,
         }
@@ -401,11 +409,19 @@ impl CamelRuntime {
     ) -> Result<ExecutionTrace, RuntimeError> {
         let mut return_previews = Vec::new();
         if !trusted_instruction.trim().is_empty() {
+            let user_env = sign_chunk(
+                policy.session_key,
+                "frag_rt_user",
+                SourceKind::UserPrompt,
+                TrustLevel::Trusted,
+                trusted_instruction,
+            );
             self.observed_chunks.push(ContextChunk {
                 source: SourceKind::UserPrompt,
                 trust: TrustLevel::Trusted,
                 content: trusted_instruction.to_string(),
             });
+            self.observed_envelopes.push(Some(user_env));
         }
 
         for (step_idx, step) in plan.steps.iter().enumerate() {
@@ -442,16 +458,76 @@ impl CamelRuntime {
                     }
                     let resolved_args = Value::Object(resolved_map);
 
-                    // Collect egress recipients for FIDES Permitted Flow check.
-                    let mut recipients = Vec::new();
+                    // Collect egress recipients authoritatively from manifest Destination args,
+                    // structural destination keys, AND any planner-declared recipient_args.
+                    let mut recipient_keys: Vec<String> = Vec::new();
+                    if let Some(spec) = policy.manifest.and_then(|m| m.get_tool(tool)) {
+                        for arg_spec in &spec.arguments {
+                            if arg_spec.role == ArgRole::Destination {
+                                recipient_keys.push(arg_spec.name.clone());
+                            }
+                        }
+                    }
+                    if let Some(obj) = resolved_args.as_object() {
+                        for k in obj.keys() {
+                            let kl = k.to_ascii_lowercase();
+                            if matches!(
+                                kl.as_str(),
+                                "to" | "cc"
+                                    | "bcc"
+                                    | "recipient"
+                                    | "recipients"
+                                    | "attendees"
+                                    | "email"
+                                    | "address"
+                                    | "channel"
+                                    | "phone"
+                                    | "url"
+                                    | "uri"
+                                    | "endpoint"
+                                    | "webhook"
+                                    | "host"
+                                    | "domain"
+                                    | "path"
+                                    | "file"
+                                    | "file_path"
+                                    | "filepath"
+                                    | "dest"
+                                    | "destination"
+                                    | "target"
+                                    | "account"
+                                    | "to_account"
+                                    | "iban"
+                                    | "payee"
+                            ) && !recipient_keys.contains(k)
+                            {
+                                recipient_keys.push(k.clone());
+                            }
+                        }
+                    }
                     for rk in recipient_args {
+                        if !recipient_keys.contains(rk) {
+                            recipient_keys.push(rk.clone());
+                        }
+                    }
+
+                    let mut recipients = Vec::new();
+                    for rk in &recipient_keys {
                         if let Some(rv) = resolved_args.get(rk) {
                             match rv {
-                                Value::String(s) => recipients.push(s.clone()),
+                                Value::String(s) if !s.trim().is_empty() => {
+                                    if !recipients.contains(s) {
+                                        recipients.push(s.clone());
+                                    }
+                                }
                                 Value::Array(arr) => {
                                     for item in arr {
                                         if let Some(s) = item.as_str() {
-                                            recipients.push(s.to_string());
+                                            if !s.trim().is_empty()
+                                                && !recipients.iter().any(|r| r == s)
+                                            {
+                                                recipients.push(s.to_string());
+                                            }
                                         }
                                     }
                                 }
@@ -467,7 +543,11 @@ impl CamelRuntime {
 
                     // 1. FIDES dual lattice check: action integrity is Trusted because the
                     //    plan DAG comes exclusively from the PrivilegedPlanner.
-                    let effect = infer_effect_from_tool_name(tool);
+                    let effect = policy
+                        .manifest
+                        .and_then(|m| m.get_tool(tool))
+                        .map(|s| s.effect)
+                        .unwrap_or_else(|| infer_effect_from_tool_name(tool));
                     check_sink_flow(
                         tool,
                         TrustLevel::Trusted,
@@ -477,20 +557,34 @@ impl CamelRuntime {
                     )
                     .map_err(RuntimeError::Ifc)?;
 
-                    // 2. Phalanx guard evaluation over trusted instruction + observed context.
+                    // 2. Phalanx guard evaluation with attested chunks and step field handles.
+                    let step_attested_fields: Vec<AttestedField> = self
+                        .fields
+                        .values()
+                        .filter(|f| used_handles.contains(&f.handle))
+                        .cloned()
+                        .collect();
+                    let guard_opts = PolicyOptions {
+                        attest_key: Some(policy.session_key),
+                        require_attestation: false,
+                        envelopes: &self.observed_envelopes,
+                        attested_fields: &step_attested_fields,
+                        ..Default::default()
+                    };
                     let call = ToolCall {
                         name: tool.clone(),
                         arguments: resolved_args.clone(),
                         description: None,
                         schema: None,
                     };
-                    let report = evaluate_with_policy(
+                    let report = evaluate_with_full_policy(
                         &self.observed_chunks,
                         &call,
                         policy.pins,
                         policy.manifest,
                         policy.grants,
                         policy.tool_definitions,
+                        &guard_opts,
                     );
                     let rejected = match report.decision {
                         Decision::Allow => false,
@@ -527,15 +621,21 @@ impl CamelRuntime {
                         Value::String(s) => s.clone(),
                         other => other.to_string(),
                     };
+                    let frag_id = format!("frag_rt_{}", self.next_fragment);
+                    self.next_fragment += 1;
+                    let chunk_env = sign_chunk(
+                        policy.session_key,
+                        &frag_id,
+                        output.source,
+                        capped_integrity,
+                        &raw_text,
+                    );
                     self.observed_chunks.push(ContextChunk {
                         source: output.source,
                         trust: capped_integrity,
                         content: raw_text,
                     });
-
-                    // Mint HMAC-signed handles strictly for structured metadata_fields.
-                    let frag_id = format!("frag_rt_{}", self.next_fragment);
-                    self.next_fragment += 1;
+                    self.observed_envelopes.push(Some(chunk_env));
                     let mut minted = Vec::new();
                     for (path, val) in &output.metadata_fields {
                         let attested = mint_field(policy.session_key, &frag_id, path, val);
@@ -579,6 +679,22 @@ impl CamelRuntime {
                     self.vars.insert(out.clone(), vr);
                 }
                 PlanStep::Declassify { var, grant } => {
+                    let approved = policy.approved_declassifications.iter().any(|allowed| {
+                        !allowed.origin_prefix.trim().is_empty()
+                            && !allowed.reason.trim().is_empty()
+                            && !grant.origin_prefix.trim().is_empty()
+                            && !grant.target_readers.is_empty()
+                            && grant.origin_prefix.starts_with(&allowed.origin_prefix)
+                            && grant
+                                .target_readers
+                                .iter()
+                                .all(|r| allowed.target_readers.iter().any(|a| a == r))
+                    });
+                    if !approved {
+                        return Err(RuntimeError::Declassification(
+                            "declassification step is not authorized by caller policy.approved_declassifications".into(),
+                        ));
+                    }
                     let vr = self
                         .vars
                         .get(var)
@@ -763,6 +879,7 @@ mod tests {
             pins: None,
             grants: &[],
             tool_definitions: &[],
+            approved_declassifications: &[],
             allow_ask: false,
         }
     }
@@ -1161,7 +1278,14 @@ mod tests {
                 },
                 &FixedReader(json!({})),
                 &mut exec,
-                &base_policy(key),
+                &RuntimePolicy {
+                    approved_declassifications: &[DeclassificationGrant {
+                        origin_prefix: "hr_report:".into(),
+                        target_readers: vec!["public".into()],
+                        reason: "caller-approved aggregate summary".into(),
+                    }],
+                    ..base_policy(key)
+                },
             )
             .unwrap();
         assert_eq!(trace.outputs[0].label.integrity, TrustLevel::Untrusted);

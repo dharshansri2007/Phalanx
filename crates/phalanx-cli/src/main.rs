@@ -1,7 +1,7 @@
 mod mcp_proxy;
 
 use phalanx_guard::attest::{mint_field, sign_chunk, AttestedField, ProvenanceEnvelope};
-use phalanx_guard::ifc::SecurityLabel;
+use phalanx_guard::ifc::{DeclassificationGrant, SecurityLabel};
 use phalanx_guard::intent::IntentGrant;
 use phalanx_guard::manifest::ToolManifest;
 use phalanx_guard::{
@@ -1190,6 +1190,8 @@ struct RunPlanBundle {
     #[serde(default)]
     tool_definitions: Vec<ToolDefinition>,
     #[serde(default)]
+    approved_declassifications: Vec<DeclassificationGrant>,
+    #[serde(default)]
     tool_fixtures: BTreeMap<String, ToolOutput>,
     #[serde(default)]
     quarantine_fixtures: BTreeMap<String, Value>,
@@ -1276,6 +1278,7 @@ fn run_plan_cmd(args: &[String]) -> ExitCode {
         pins: pins.as_ref(),
         grants: &bundle.grants,
         tool_definitions: &bundle.tool_definitions,
+        approved_declassifications: &bundle.approved_declassifications,
         allow_ask,
     };
     let mut rt = CamelRuntime::new();

@@ -172,6 +172,10 @@ impl ToolManifest {
 }
 
 fn matches_path_pattern(path: &str, pattern: &str) -> bool {
+    let path_lc = path.to_ascii_lowercase();
+    let pat_lc = pattern.to_ascii_lowercase();
+    let path = path_lc.as_str();
+    let pattern = pat_lc.as_str();
     if let Some(inner) = pattern
         .strip_prefix("**/")
         .and_then(|s| s.strip_suffix("/**"))
