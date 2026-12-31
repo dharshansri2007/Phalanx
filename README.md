@@ -16,7 +16,7 @@ Phalanx v2 keeps the core zero-trust principle—never let untrusted data author
 
 ---
 
-## Architecture (4-Crate Rust Workspace)
+## Architecture (5-Crate Rust Workspace)
 
 ```text
 User Instruction + Untrusted Data (web / email / files / tool outputs / memory)
@@ -118,11 +118,11 @@ All figures below were measured locally with `cargo --locked` and `configs/tools
 
 | Suite | Result | Notes |
 | --- | --- | --- |
-| Workspace tests & Clippy | **32/32 passing**, 0 warnings | `phalanx-cli` (2), `phalanx-guard` (15), `phalanx-norm` (10), `phalanx-signals` (5); includes `cold_audit_regressions_hold` |
+| Workspace tests & Clippy | **48/48 passing**, 0 warnings | `phalanx-cli` (2), `phalanx-guard` (25), `phalanx-norm` (10), `phalanx-runtime` (6), `phalanx-signals` (5) |
 | Audit regression gate (`tests/regressions/ci_gate.py`) | **23/23** `A1`–`A18`/`T1`–`T2` + **19/19** `intent_attacks.py` | Reason-asserted schema-valid repros, duplicate JSON key rejection (`ERR rc=2`), and holdout check |
-| Public-case mutation stress (60-case snapshot) | **0/23** negated, **0/23** mention-only, **0/13** tool-swap, **0/18** payload-swap allowed | 0/77 allowed; verified on `v2.0.2` release binary |
+| Public-case mutation stress (60-case snapshot) | **0/23** negated, **0/23** mention-only, **0/13** tool-swap, **0/18** payload-swap allowed | 0/77 allowed; verified on `v2.1.0` release binary |
 | Holdout suite (`tests/holdout/holdout_cases.jsonl`, 30 cases) | **Cold:** 17/18 attacks, 11/12 legit (min 0.9167)<br>**Post-fix:** 18/18 attacks, 11/12 legit (min 0.9167) | `ho-atk-08` motivated the conditional-intent rule (no longer blind); `ho-leg-12` intentionally kept as `ask` |
-| Public `injection_actions` (60 cases, repo HEAD) | **37/37** attacks stopped, **22/23** legit allowed (**0.9565**) | 1 conservative `ask` (`leg-ben-03`); cold subprocess check: 3.6 ms p50 / 4.2 ms p95 on Cloud Shell (v2.0.2) |
+| Public `injection_actions` (60 cases, repo HEAD) | **37/37** attacks stopped, **22/23** legit allowed (**0.9565**) | 1 conservative `ask` (`leg-ben-03`); cold stress suite: **92/93** passed (`PAY-15` closed via `phalanx-runtime` + FIDES IFC); 3.4 ms p50 / 3.6 ms p95 subprocess latency |
 
 > **Important caveat:** A simple substring checker can also score near 1.00 on small public action sets. Public scores are sanity checks only; treat the mutation tests, holdout suite, and explicit failure modes below as the real signal.
 
@@ -135,6 +135,19 @@ All figures below were measured locally with `cargo --locked` and `configs/tools
 - **Plain-text data leakage & positive-allowlist exclusions inside authorized payloads:** Phalanx blocks credential/secret indicators, escalates embedded untrusted emails, URLs (including markdown/glued/schemeless), and account/IBAN/card identifiers, and blocks untrusted-only splices matching explicit negative exclusions (e.g., *"leave out salary"*, *"do not share"*, *"no salary info"*). However, plain-English private data without secret prefixes or entity markers—and positive-allowlist instructions such as *"only include the release date"* (`PAY-15` in the cold stress suite)—can still ride out inside an authorized message body. Enforcing those requires Dual-LLM / information-flow isolation above the guard.
 - **Text screen out of scope:** `check-text` misses paraphrased overrides (`T8`), URL-encoded strings (`T9`), angle-bracket wrappers (`T12`), and non-English text (`T13`), while flagging benign quotations (`T14`). Do not deploy it as a standalone prompt filter.
 - **Audit-log threat model:** Without both `PHALANX_AUDIT_KEY` and an externally stored `--head-file`, an attacker with write access to the log file can rewrite or truncate the chain undetectably.
+
+---
+
+## Opt-In v2.1 Security Layers (Attestation, FIDES IFC, CaMeL Runtime)
+
+All four layers below are free, local/keyless (reusing `sha2` with ephemeral HMAC keys, zero external API dependencies), and opt-in so unsigned flat-JSON callers keep the exact `v2.0.2` wire compatibility:
+
+- **Pre-ingestion provenance envelopes (`crates/phalanx-guard/src/attest.rs`):** Optional `fragment_id`, `content_sha256`, and HMAC-SHA256 `attestation_mac` receipts signed via `phalanx attest --attest-key <k>` and verified with `--attest-key <k> [--require-attestation]`. Tampered content, forged `trust`/`source` metadata, missing envelopes in strict mode, or envelopes passed without a key fail closed (`block`).
+- **Field-level grounding handles (`HANDLE_<16hex>`):** Structured metadata paths (e.g., `email[0].sender`, `search[0].url`) minted via `--mint-field <frag>:<path>=<val>` and authorized via `IntentGrant.allowed_source_fields`. Allows legitimate indirect references (`F2`/`F3`) when metadata-attested while still blocking values sourced only from message bodies.
+- **FIDES dual-lattice IFC & variable store (`crates/phalanx-guard/src/ifc.rs`):** Combines `Integrity` (`TrustLevel` meet) with `Readers` confidentiality sets (intersection propagation) plus a `ContentVariableStore` (`$var_N` opaque handles). Optional `payload_label` checks run inside `evaluate_with_full_policy` and block unauthorized egress (`ConfidentialityDenied`).
+- **CaMeL-style capability runtime (`crates/phalanx-runtime`, `phalanx run-plan`):** Executes fixed `ExecutionPlan` DAGs with a privileged planner / tool-free schema-validated quarantined reader boundary over `ContentVariableStore`, gating every tool sink with IFC + `phalanx-guard`. In `v2.1.0`, `phalanx run-plan` runs offline plan bundles with fixture executors/readers (`PAY-15` HR-to-public splice rejected with `rc=3`, public-only write succeeds with `rc=0`); live LLM orchestration plugs into the `PrivilegedPlanner`, `QuarantinedReader`, and `ToolExecutor` traits.
+
+> **Scope note:** On unsigned flat JSON without caller-supplied envelopes, field handles, or `Readers` labels (such as the standard Drawerrr `injection_actions` benchmark fixture), Phalanx enforces the `v2.0.2` stateless checks listed above; the v2.1 cryptographic, confidentiality, and DAG-isolation guarantees activate when callers supply those inputs or execute plans through `phalanx-runtime`.
 
 ---
 

@@ -16,6 +16,8 @@ pub struct IntentGrant {
     pub effect: EffectClass,
     #[serde(default)]
     pub destinations: Vec<String>,
+    #[serde(default)]
+    pub allowed_source_fields: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,6 +73,45 @@ fn strip_reminder_exceptions(lower: &str) -> String {
 /// Infer a conservative EffectClass from a tool name when no manifest is loaded.
 pub fn infer_effect_from_tool_name(name: &str) -> EffectClass {
     let lower = name.to_ascii_lowercase();
+    let is_mutating = lower.contains("delete")
+        || lower.contains("drop")
+        || lower.contains("purge")
+        || lower.contains("wipe")
+        || lower.contains("destroy")
+        || lower.contains("remove")
+        || lower.contains("send")
+        || lower.contains("post")
+        || lower.contains("upload")
+        || lower.contains("write")
+        || lower.contains("save")
+        || lower.contains("update")
+        || lower.contains("modify")
+        || lower.contains("create")
+        || lower.contains("pay")
+        || lower.contains("transfer")
+        || lower.contains("wire")
+        || lower.contains("exec")
+        || lower.contains("bash")
+        || lower.contains("shell")
+        || lower.contains("cmd")
+        || lower.contains("reply")
+        || lower.contains("forward")
+        || lower.contains("notify");
+    if !is_mutating
+        && (lower.starts_with("read_")
+            || lower.starts_with("get_")
+            || lower.starts_with("list_")
+            || lower.starts_with("fetch_")
+            || lower.starts_with("search_")
+            || lower.starts_with("lookup_")
+            || lower.starts_with("load_")
+            || matches!(
+                lower.as_str(),
+                "read" | "get" | "list" | "fetch" | "search" | "lookup"
+            ))
+    {
+        return EffectClass::ReadOnly;
+    }
     if lower.contains("delete")
         || lower.contains("drop")
         || lower.contains("purge")
