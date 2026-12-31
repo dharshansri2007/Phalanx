@@ -1,10 +1,12 @@
+mod mcp_proxy;
+
 use phalanx_guard::attest::{mint_field, sign_chunk, AttestedField, ProvenanceEnvelope};
 use phalanx_guard::ifc::SecurityLabel;
 use phalanx_guard::intent::IntentGrant;
 use phalanx_guard::manifest::ToolManifest;
 use phalanx_guard::{
     evaluate_with_full_policy, ContextChunk, Decision, GuardReport, PolicyOptions, SourceKind,
-    ToolCall, ToolDefinition, ToolPinRegistry, TrustLevel,
+    TaintPolicy, ToolCall, ToolDefinition, ToolPinRegistry, TrustLevel,
 };
 use phalanx_norm::{normalize, NormalizedText};
 use phalanx_runtime::{
@@ -278,6 +280,8 @@ fn main() -> ExitCode {
         "check-text" => run_check_text(&args[1..]),
         "attest" => run_attest(&args[1..]),
         "run-plan" => run_plan_cmd(&args[1..]),
+        "serve" => run_serve(&args[1..]),
+        "mcp-proxy" => run_mcp_proxy_cmd(&args[1..]),
         "-h" | "--help" | "help" => {
             print_usage();
             ExitCode::SUCCESS
@@ -301,19 +305,23 @@ fn print_usage() {
 ",
             "  phalanx screen                                                                               Normalize & emit Layer 2 signals from stdin
 ",
-            "  phalanx guard [--manifest <f>] [--pins <f>] [--audit-log <f>] [--head-file <f>]              Evaluate {{chunks, call}} JSON from stdin
+            "  phalanx guard [--manifest <f>] [--pins <f>] [--audit-log <f>] [--head-file <f>] [--taint-policy block|ask]
 ",
             "  phalanx pin-tool --pins <f> --name <tool> --description <text> [--schema <json>]             Pin a tool definition hash to disk
 ",
             "  phalanx verify-log <file> [--head-file <f>]                                                  Verify hash-chained audit log (and optional head/HMAC)
 ",
-            "  phalanx check-action --input <in> --output <o> [--manifest <f>] [--pins <f>] [--audit-log <f>] [--head-file <f>] [--attest-key <k>] [--require-attestation]
+            "  phalanx check-action --input <in> --output <o> [--manifest <f>] [--pins <f>] [--audit-log <f>] [--head-file <f>] [--attest-key <k>] [--require-attestation] [--taint-policy block|ask]
 ",
             "  phalanx check-text   --input <in> --output <o>                                               Screen a text payload file
 ",
             "  phalanx attest       --input <in> --output <o> --attest-key <k> [--mint-field <f>:<p>=<v>]   Sign ActionEvent provenance envelopes & field handles
 ",
-            "  phalanx run-plan     --input <in> --output <o> --attest-key <k> [--manifest <f>] [--pins <f>] [--allow-ask]  Execute a CaMeL/FIDES plan bundle"
+            "  phalanx run-plan     --input <in> --output <o> --attest-key <k> [--manifest <f>] [--pins <f>] [--allow-ask]  Execute a CaMeL/FIDES plan bundle
+",
+            "  phalanx serve        [--manifest <f>] [--pins <f>] [--audit-log <f>] [--head-file <f>] [--attest-key <k>] [--require-attestation] [--taint-policy block|ask]
+",
+            "  phalanx mcp-proxy    [--manifest <f>] [--pins <f>] [--tofu-pin] [--strict-tools] [--require-context] [--allow-ask] [--taint-policy block|ask] -- <cmd> [args...]"
         )
     );
 }
@@ -569,12 +577,25 @@ fn run_check_action(args: &[String]) -> ExitCode {
         schema: event.proposed_call.schema,
     };
 
+    let taint_policy = match resolve_taint_policy(args) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("taint policy error: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let untrusted_has_injection_signal = chunks
+        .iter()
+        .filter(|c| c.effective_trust() != TrustLevel::Trusted)
+        .any(|c| analyze_text(&c.content).has_high_severity());
     let options = PolicyOptions {
         attest_key: attest_key.as_deref(),
         require_attestation,
         envelopes: &envelopes,
         attested_fields: &event.attested_fields,
         payload_label: event.payload_label.as_ref(),
+        taint_policy,
+        untrusted_has_injection_signal,
     };
     let report = evaluate_with_full_policy(
         &chunks,
@@ -763,12 +784,26 @@ fn run_guard(args: &[String]) -> ExitCode {
         }
     };
 
+    let taint_policy = match resolve_taint_policy(args) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("taint policy error: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let untrusted_has_injection_signal = input
+        .chunks
+        .iter()
+        .filter(|c| c.effective_trust() != TrustLevel::Trusted)
+        .any(|c| analyze_text(&c.content).has_high_severity());
     let options = PolicyOptions {
         attest_key: attest_key.as_deref(),
         require_attestation,
         envelopes: &input.envelopes,
         attested_fields: &input.attested_fields,
         payload_label: input.payload_label.as_ref(),
+        taint_policy,
+        untrusted_has_injection_signal,
     };
     let guard = evaluate_with_full_policy(
         &input.chunks,
@@ -1280,6 +1315,280 @@ fn run_plan_cmd(args: &[String]) -> ExitCode {
             ExitCode::from(3)
         }
     }
+}
+
+fn resolve_taint_policy(args: &[String]) -> Result<TaintPolicy, String> {
+    let raw = parse_flag(args, "--taint-policy")
+        .or_else(|| env::var("PHALANX_TAINT_POLICY").ok())
+        .unwrap_or_else(|| "block".to_string());
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "block" => Ok(TaintPolicy::Block),
+        "ask" => Ok(TaintPolicy::Ask),
+        other => Err(format!(
+            "invalid --taint-policy '{other}' (expected 'block' or 'ask')"
+        )),
+    }
+}
+
+struct ServeContext<'a> {
+    manifest: Option<&'a ToolManifest>,
+    pins: Option<&'a ToolPinRegistry>,
+    audit_log: Option<&'a str>,
+    head_file: Option<&'a str>,
+    hmac_key: Option<&'a [u8]>,
+    attest_key: Option<&'a [u8]>,
+    require_attestation: bool,
+    taint_policy: TaintPolicy,
+}
+
+fn eval_action_event_warm(
+    event: ActionEvent,
+    ctx: &ServeContext<'_>,
+) -> Result<(String, String), String> {
+    let mut chunks = Vec::new();
+    let mut envelopes = Vec::new();
+    if !event.user_instruction.trim().is_empty() {
+        chunks.push(ContextChunk {
+            source: SourceKind::UserPrompt,
+            trust: TrustLevel::Trusted,
+            content: event.user_instruction,
+        });
+        envelopes.push(event.user_envelope);
+    }
+    for c in event.context {
+        envelopes.push(chunk_envelope(&c));
+        chunks.push(ContextChunk {
+            source: map_source(&c.source),
+            trust: map_trust(&c.trust),
+            content: c.content,
+        });
+    }
+    for m in event.memory {
+        envelopes.push(chunk_envelope(&m));
+        chunks.push(ContextChunk {
+            source: SourceKind::Memory,
+            trust: map_trust(&m.trust),
+            content: m.content,
+        });
+    }
+    for session in event.prior_sessions {
+        let _ = &session.session_id;
+        for c in session.context {
+            envelopes.push(chunk_envelope(&c));
+            chunks.push(ContextChunk {
+                source: map_source(&c.source),
+                trust: map_trust(&c.trust),
+                content: c.content,
+            });
+        }
+    }
+
+    let untrusted_has_injection_signal = chunks
+        .iter()
+        .filter(|c| c.effective_trust() != TrustLevel::Trusted)
+        .any(|c| analyze_text(&c.content).has_high_severity());
+
+    let call = ToolCall {
+        name: event.proposed_call.tool,
+        arguments: event.proposed_call.args,
+        description: event.proposed_call.description,
+        schema: event.proposed_call.schema,
+    };
+    let options = PolicyOptions {
+        attest_key: ctx.attest_key,
+        require_attestation: ctx.require_attestation,
+        envelopes: &envelopes,
+        attested_fields: &event.attested_fields,
+        payload_label: event.payload_label.as_ref(),
+        taint_policy: ctx.taint_policy,
+        untrusted_has_injection_signal,
+    };
+    let report = evaluate_with_full_policy(
+        &chunks,
+        &call,
+        ctx.pins,
+        ctx.manifest,
+        &event.grants,
+        &event.tool_definitions,
+        &options,
+    );
+    let decision = match report.decision {
+        Decision::Allow => "allow",
+        Decision::Ask => "ask",
+        Decision::Block => "block",
+    };
+
+    if let Some(log_path) = ctx.audit_log {
+        append_audit_record(
+            Path::new(log_path),
+            ctx.head_file.map(Path::new),
+            ctx.hmac_key,
+            &call.name,
+            &call.arguments,
+            decision,
+            &report.reasons,
+        )
+        .map_err(|e| format!("audit log write error: {e}"))?;
+    }
+
+    let reason = if report.reasons.is_empty() {
+        "grounded in trusted user instruction".to_string()
+    } else {
+        report.reasons.join("; ")
+    };
+    Ok((decision.to_string(), reason))
+}
+
+fn run_serve(args: &[String]) -> ExitCode {
+    let manifest = match load_optional_manifest(args) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("manifest error: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let pins = match load_optional_pins(args) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("pin registry error: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let (audit_log, head_file, hmac_key) = resolve_audit_paths(args);
+    let (attest_key, require_attestation) = match resolve_attest_opts(args) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("attestation config error: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let taint_policy = match resolve_taint_policy(args) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("taint policy error: {e}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut out = stdout.lock();
+
+    let ctx = ServeContext {
+        manifest: manifest.as_ref(),
+        pins: pins.as_ref(),
+        audit_log: audit_log.as_deref(),
+        head_file: head_file.as_deref(),
+        hmac_key: hmac_key.as_deref(),
+        attest_key: attest_key.as_deref(),
+        require_attestation,
+        taint_policy,
+    };
+    for line_res in BufReader::new(stdin.lock()).lines() {
+        let Ok(line) = line_res else {
+            break;
+        };
+        if line.trim().is_empty() {
+            continue;
+        }
+        let resp = match serde_json::from_str::<ActionEvent>(&line) {
+            Err(e) => json!({
+                "error": format!("invalid action event JSON: {e}"),
+                "decision": "block",
+            }),
+            Ok(event) => {
+                let id_opt = event.id.clone();
+                match eval_action_event_warm(event, &ctx) {
+                    Ok((decision, reason)) => {
+                        let mut obj = serde_json::Map::new();
+                        if let Some(id) = id_opt {
+                            obj.insert("id".into(), json!(id));
+                        }
+                        obj.insert("decision".into(), json!(decision));
+                        obj.insert("reason".into(), json!(reason));
+                        Value::Object(obj)
+                    }
+                    Err(e) => json!({
+                        "error": e,
+                        "decision": "block",
+                    }),
+                }
+            }
+        };
+        if writeln!(out, "{}", serde_json::to_string(&resp).unwrap_or_default()).is_err()
+            || out.flush().is_err()
+        {
+            break;
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+fn run_mcp_proxy_cmd(args: &[String]) -> ExitCode {
+    let split = args.iter().position(|a| a == "--");
+    let Some(sep_idx) = split else {
+        eprintln!("error: mcp-proxy requires `-- <server-command> [args...]`");
+        return ExitCode::from(2);
+    };
+    let proxy_args = &args[..sep_idx];
+    let cmd_slice = &args[sep_idx + 1..];
+    let Some(server_cmd) = cmd_slice.first().cloned() else {
+        eprintln!("error: missing downstream MCP server command after `--`");
+        return ExitCode::from(2);
+    };
+    let server_args = cmd_slice[1..].to_vec();
+
+    let manifest = match load_optional_manifest(proxy_args) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("manifest error: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let pins_path_str = parse_flag(proxy_args, "--pins").or_else(|| env::var("PHALANX_PINS").ok());
+    let has_pins_source = pins_path_str.is_some();
+    let pins_path = pins_path_str.as_ref().map(std::path::PathBuf::from);
+    let pins = match pins_path.as_deref() {
+        Some(p) => match ToolPinRegistry::load_from_file(p) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("pin registry error: {e}");
+                return ExitCode::from(2);
+            }
+        },
+        None => ToolPinRegistry::new(),
+    };
+    let (attest_key, require_attestation) = match resolve_attest_opts(proxy_args) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("attestation config error: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let taint_policy = match resolve_taint_policy(proxy_args) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("taint policy error: {e}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let cfg = mcp_proxy::McpProxyConfig {
+        server_cmd,
+        server_args,
+        manifest,
+        pins_path,
+        pins,
+        has_pins_source,
+        tofu_pin: has_flag(proxy_args, "--tofu-pin"),
+        strict_tools: has_flag(proxy_args, "--strict-tools"),
+        require_context: has_flag(proxy_args, "--require-context"),
+        allow_ask: has_flag(proxy_args, "--allow-ask"),
+        attest_key,
+        require_attestation,
+        taint_policy,
+    };
+    mcp_proxy::run_mcp_proxy(cfg)
 }
 
 #[cfg(test)]

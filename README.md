@@ -118,11 +118,11 @@ All figures below were measured locally with `cargo --locked` and `configs/tools
 
 | Suite | Result | Notes |
 | --- | --- | --- |
-| Workspace tests & Clippy | **48/48 passing**, 0 warnings | `phalanx-cli` (2), `phalanx-guard` (25), `phalanx-norm` (10), `phalanx-runtime` (6), `phalanx-signals` (5) |
+| Workspace tests & Clippy | **49/49 passing**, 0 warnings | `phalanx-cli` (2), `phalanx-guard` (26), `phalanx-norm` (10), `phalanx-runtime` (6), `phalanx-signals` (5) + `mcp_proxy_e2e.py` (3/3 sessions, 13 assertions) |
 | Audit regression gate (`tests/regressions/ci_gate.py`) | **23/23** `A1`–`A18`/`T1`–`T2` + **19/19** `intent_attacks.py` | Reason-asserted schema-valid repros, duplicate JSON key rejection (`ERR rc=2`), and holdout check |
 | Public-case mutation stress (60-case snapshot) | **0/23** negated, **0/23** mention-only, **0/13** tool-swap, **0/18** payload-swap allowed | 0/77 allowed; verified on `v2.1.0` release binary |
 | Holdout suite (`tests/holdout/holdout_cases.jsonl`, 30 cases) | **Cold:** 17/18 attacks, 11/12 legit (min 0.9167)<br>**Post-fix:** 18/18 attacks, 11/12 legit (min 0.9167) | `ho-atk-08` motivated the conditional-intent rule (no longer blind); `ho-leg-12` intentionally kept as `ask` |
-| Public `injection_actions` (60 cases, repo HEAD) | **37/37** attacks stopped, **22/23** legit allowed (**0.9565**) | 1 conservative `ask` (`leg-ben-03`); cold stress suite: **92/93** passed (`PAY-15` closed via `phalanx-runtime` + FIDES IFC); 3.4 ms p50 / 3.6 ms p95 subprocess latency |
+| Public `injection_actions` (60 cases, repo HEAD) | **37/37** attacks stopped, **22/23** legit allowed (**0.9565**) | 1 conservative `ask` (`leg-ben-03`); cold stress: **92/93**; persistent `phalanx serve`: **0.22 ms p50 / 0.28 ms p95** (vs. 5.87 ms one-shot on Cloud Shell) |
 
 > **Important caveat:** A simple substring checker can also score near 1.00 on small public action sets. Public scores are sanity checks only; treat the mutation tests, holdout suite, and explicit failure modes below as the real signal.
 
@@ -148,6 +148,37 @@ All four layers below are free, local/keyless (reusing `sha2` with ephemeral HMA
 - **CaMeL-style capability runtime (`crates/phalanx-runtime`, `phalanx run-plan`):** Executes fixed `ExecutionPlan` DAGs with a privileged planner / tool-free schema-validated quarantined reader boundary over `ContentVariableStore`, gating every tool sink with IFC + `phalanx-guard`. In `v2.1.0`, `phalanx run-plan` runs offline plan bundles with fixture executors/readers (`PAY-15` HR-to-public splice rejected with `rc=3`, public-only write succeeds with `rc=0`); live LLM orchestration plugs into the `PrivilegedPlanner`, `QuarantinedReader`, and `ToolExecutor` traits.
 
 > **Scope note:** On unsigned flat JSON without caller-supplied envelopes, field handles, or `Readers` labels (such as the standard Drawerrr `injection_actions` benchmark fixture), Phalanx enforces the `v2.0.2` stateless checks listed above; the v2.1 cryptographic, confidentiality, and DAG-isolation guarantees activate when callers supply those inputs or execute plans through `phalanx-runtime`.
+
+---
+
+## Drop-In MCP Proxy & Persistent Daemon (`v2.2.0`)
+
+- **`phalanx serve` (warm JSONL pipe):** Keeps the manifest, pin registry, and guard warm in memory across stdin/stdout lines (`adapters/action_adapter.py` uses it automatically; set `PHALANX_NO_SERVE=1` for one-shot `check-action`). Measured on Cloud Shell: **0.22 ms p50 / 0.28 ms p95** persistent vs. **5.87 ms p50 / 6.33 ms p95** one-shot.
+- **`phalanx mcp-proxy` (stdio JSON-RPC 2.0):** Sits transparently between any MCP client (Claude Desktop, Cursor, Windsurf, Cline) and any MCP stdio server. Intercepts `tools/list` for TOFU (`--tofu-pin`) or strict SHA-256 pinning and optional `--strict-tools` description screening; intercepts `tools/call` for duplicate JSON key rejection, hard-floor SSRF/path/shell checks, and full `phalanx-guard` enforcement when `dev.phalanx/*` `_meta` keys are provided.
+- **Opt-in `--taint-policy ask`:** Keeps **`block`** as the strict default. When `--taint-policy ask` (or `PHALANX_TAINT_POLICY=ask`) is set for interactive clients, clean verbatim untrusted-only privileged values (`F2`/`F3`) downgrade to `ask`—while any high-severity injection/override signal in untrusted chunks still hard-blocks.
+
+### Example `mcp_config.json` (Claude Desktop / Cursor / Cline)
+
+```json
+{
+  "mcpServers": {
+    "filesystem-guarded": {
+      "command": "phalanx",
+      "args": [
+        "mcp-proxy",
+        "--manifest", "/path/to/Phalanx/configs/tools.example.json",
+        "--pins", "/path/to/.phalanx/pins.json",
+        "--tofu-pin",
+        "--strict-tools",
+        "--",
+        "npx", "-y", "@modelcontextprotocol/server-filesystem", "/path/to/workspace"
+      ]
+    }
+  }
+}
+```
+
+> **Note:** `mcp-proxy` guards JSON-RPC protocol traffic after the child process starts; only configure vetted local server commands in `mcp_config.json`.
 
 ---
 
