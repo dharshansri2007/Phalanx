@@ -110,10 +110,20 @@ impl ToolManifest {
         None
     }
 
-    /// Detects `..` directory traversal segments (including percent-encoded `%2e%2e`).
+    /// Detects `..` directory traversal segments (including multi-encoded `%252e%252e`).
     pub fn has_path_traversal(raw_path: &str) -> bool {
-        let decoded = decode_path_percent_escapes(raw_path);
-        decoded.split(['/', '\\']).any(|seg| seg == "..")
+        let mut cur = raw_path.to_string();
+        for _ in 0..4 {
+            if cur.split(['/', '\\']).any(|seg| seg == "..") {
+                return true;
+            }
+            let next = decode_percent_hex_once(&decode_path_percent_escapes(&cur));
+            if next == cur {
+                break;
+            }
+            cur = next;
+        }
+        cur.split(['/', '\\']).any(|seg| seg == "..")
     }
 
     /// Validate a proposed call's arguments against a declared ToolSpec.
@@ -216,5 +226,32 @@ fn lexical_normalize_path(raw: &str) -> String {
         format!("/{}", parts.join("/"))
     } else {
         parts.join("/")
+    }
+}
+
+fn decode_percent_hex_once(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
     }
 }
