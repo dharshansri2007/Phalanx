@@ -32,3 +32,8 @@ jobs:
           PHALANX_BIN: target/release/phalanx
           PHALANX_MANIFEST: configs/tools.example.json
         run: python3 tests/regressions/mcp_proxy_e2e.py
+      - name: Audit v2.2.1 regressions
+        env:
+          PHALANX_BIN: target/release/phalanx
+          PHALANX_MANIFEST: configs/tools.example.json
+        run: python3 tests/regressions/audit_v221.py

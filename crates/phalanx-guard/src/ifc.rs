@@ -269,6 +269,22 @@ impl ContentVariableStore {
         if grant.reason.trim().is_empty() {
             return Err("declassification requires a non-empty reason".into());
         }
+        if grant.origin_prefix.trim().is_empty() {
+            return Err("declassification requires a non-empty origin_prefix".into());
+        }
+        if grant.target_readers.is_empty()
+            || grant.target_readers.iter().all(|r| r.trim().is_empty())
+        {
+            return Err("declassification requires at least one non-empty target_reader".into());
+        }
+        if grant.origin_prefix.trim().is_empty() {
+            return Err("declassification requires a non-empty origin_prefix".into());
+        }
+        if grant.target_readers.is_empty()
+            || grant.target_readers.iter().all(|r| r.trim().is_empty())
+        {
+            return Err("declassification requires at least one non-empty target_reader".into());
+        }
         let entry = self
             .entries
             .get_mut(&var_ref.0)

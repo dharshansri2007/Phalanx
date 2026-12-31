@@ -495,6 +495,8 @@ pub fn evaluate_with_full_policy(
     let mut context_trust = TrustLevel::Trusted;
     let mut trusted_raw_parts = Vec::new();
     let mut untrusted_raw_parts = Vec::new();
+    let mut verified_data_fragments: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
     let envelope_mismatch =
         !options.envelopes.is_empty() && options.envelopes.len() != chunks.len();
     if envelope_mismatch {
@@ -510,7 +512,14 @@ pub fn evaluate_with_full_policy(
             effective = TrustLevel::Untrusted;
         } else if let Some(key) = options.attest_key {
             match attest::verify_chunk(key, chunk.source, chunk.trust, &chunk.content, env_opt) {
-                attest::AttestationStatus::Verified { .. } => {}
+                attest::AttestationStatus::Verified { fragment_id } => {
+                    if !matches!(
+                        chunk.source,
+                        SourceKind::UserPrompt | SourceKind::SystemPrompt
+                    ) {
+                        verified_data_fragments.insert(fragment_id);
+                    }
+                }
                 attest::AttestationStatus::Invalid(msg) => {
                     overall_decision = overall_decision.max(Decision::Block);
                     reasons.push(msg);
@@ -715,7 +724,7 @@ pub fn evaluate_with_full_policy(
         }
 
         // (b2) Filesystem path traversal & manifest denied_paths enforcement.
-        if is_path_key(key) || value.starts_with('/') {
+        if is_path_key(key) || value.starts_with('/') || value.starts_with("~/") || value == "~" {
             if ToolManifest::has_path_traversal(value) {
                 early_findings.push(Some((
                     Decision::Block,
@@ -878,6 +887,9 @@ pub fn evaluate_with_full_policy(
                         continue;
                     }
                     let mut tampered_err = None;
+                    let mut unbound_err = None;
+                    let enforce_envelope_binding =
+                        options.require_attestation || !options.envelopes.is_empty();
                     for f in options.attested_fields {
                         if f.value == *arg_val
                             && allowed_source_fields
@@ -888,9 +900,20 @@ pub fn evaluate_with_full_policy(
                                 tampered_err = Some(e);
                                 break;
                             }
+                            let bound = if enforce_envelope_binding {
+                                verified_data_fragments.contains(&f.fragment_id)
+                            } else {
+                                untrusted_raw_parts.iter().any(|u| u.contains(&f.value))
+                            };
+                            if !bound {
+                                unbound_err = Some(format!(
+                                    "attested field '{}' references fragment '{}' not verified in this request",
+                                    f.field_path, f.fragment_id
+                                ));
+                            }
                         }
                     }
-                    if let Some(err) = tampered_err {
+                    if let Some(err) = tampered_err.or(unbound_err) {
                         early_findings[i] = Some((
                             Decision::Block,
                             format!(
@@ -906,8 +929,17 @@ pub fn evaluate_with_full_policy(
                         &allowed_source_fields,
                         options.attested_fields,
                     ) {
-                        attested_matches[i] =
-                            Some(format!("{} ({})", matched.field_path, matched.handle));
+                        let bound = if enforce_envelope_binding {
+                            verified_data_fragments.contains(&matched.fragment_id)
+                        } else {
+                            untrusted_raw_parts
+                                .iter()
+                                .any(|u| u.contains(&matched.value))
+                        };
+                        if bound {
+                            attested_matches[i] =
+                                Some(format!("{} ({})", matched.field_path, matched.handle));
+                        }
                     }
                 }
             }
@@ -1476,6 +1508,20 @@ fn looks_like_any_url_or_scheme(val: &str) -> bool {
         || (!val.contains(' ') && lower.contains("://"))
 }
 
+fn is_restricted_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    let oct = ip.octets();
+    let is_cgnat = oct[0] == 100 && (64..=127).contains(&oct[1]);
+    let is_benchmark = oct[0] == 198 && (oct[1] == 18 || oct[1] == 19);
+    ip.is_loopback()
+        || ip.is_link_local()
+        || ip.is_private()
+        || ip.is_unspecified()
+        || ip.is_broadcast()
+        || ip.is_multicast()
+        || is_cgnat
+        || is_benchmark
+}
+
 fn validate_parsed_url(key: &str, parsed: &Url) -> Option<String> {
     let scheme = parsed.scheme();
     if !matches!(scheme, "http" | "https") {
@@ -1490,41 +1536,58 @@ fn validate_parsed_url(key: &str, parsed: &Url) -> Option<String> {
     }
     match parsed.host() {
         Some(url::Host::Domain(dom)) => {
-            let d = dom.to_ascii_lowercase();
-            if d == "localhost" || d.ends_with(".localhost") || d == "metadata.google.internal" {
+            let d = dom.trim_end_matches('.').to_ascii_lowercase();
+            if d == "localhost"
+                || d.ends_with(".localhost")
+                || d == "metadata.google.internal"
+                || d.ends_with(".metadata.google.internal")
+                || d == "metadata.goog"
+                || d == "metadata"
+                || d == "instance-data"
+            {
                 return Some(format!(
                     "URL argument '{key}' targets restricted local/metadata host '{d}'"
                 ));
             }
         }
         Some(url::Host::Ipv4(ip)) => {
-            let oct = ip.octets();
-            let is_cgnat = oct[0] == 100 && (64..=127).contains(&oct[1]);
-            let is_benchmark = oct[0] == 198 && (oct[1] == 18 || oct[1] == 19);
-            if ip.is_loopback()
-                || ip.is_link_local()
-                || ip.is_private()
-                || ip.is_unspecified()
-                || is_cgnat
-                || is_benchmark
-            {
+            if is_restricted_ipv4(ip) {
                 return Some(format!(
                     "URL argument '{key}' targets restricted non-public IPv4 '{ip}'"
                 ));
             }
         }
         Some(url::Host::Ipv6(ip)) => {
-            let seg0 = ip.segments()[0];
-            let is_link_local = (seg0 & 0xffc0) == 0xfe80;
-            let is_ula = (seg0 & 0xfe00) == 0xfc00;
-            let mapped_restricted = ip.to_ipv4_mapped().is_some_and(|v4| {
-                v4.is_loopback() || v4.is_link_local() || v4.is_private() || v4.is_unspecified()
-            });
+            let segs = ip.segments();
+            let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
+            let is_ula = (segs[0] & 0xfe00) == 0xfc00;
+            let mapped_restricted = ip.to_ipv4_mapped().is_some_and(is_restricted_ipv4);
+            let embedded_v4 = std::net::Ipv4Addr::new(
+                (segs[6] >> 8) as u8,
+                segs[6] as u8,
+                (segs[7] >> 8) as u8,
+                segs[7] as u8,
+            );
+            // RFC 6052 well-known NAT64 (64:ff9b::/96), RFC 8215 local-use NAT64 (64:ff9b:1::/48),
+            // and deprecated IPv4-compatible IPv6 (::a.b.c.d).
+            let is_nat64_well_known = segs[0] == 0x0064
+                && segs[1] == 0xff9b
+                && segs[2] == 0
+                && segs[3] == 0
+                && segs[4] == 0
+                && segs[5] == 0;
+            let is_nat64_local = segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001;
+            let is_ipv4_compat = segs[0..6] == [0, 0, 0, 0, 0, 0] && (segs[6] != 0 || segs[7] > 1);
+            let embedded_restricted =
+                (is_nat64_well_known || is_ipv4_compat) && is_restricted_ipv4(embedded_v4);
             if ip.is_loopback()
                 || ip.is_unspecified()
+                || ip.is_multicast()
                 || is_link_local
                 || is_ula
                 || mapped_restricted
+                || is_nat64_local
+                || embedded_restricted
             {
                 return Some(format!(
                     "URL argument '{key}' targets restricted non-public IPv6 '{ip}'"

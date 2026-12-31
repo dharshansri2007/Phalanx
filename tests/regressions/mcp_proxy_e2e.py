@@ -157,12 +157,12 @@ def main() -> None:
                     "_meta": {"dev.phalanx/user_instruction": "Email bob@corp.test with Hi"},
                 },
             },
-            # Benign plain MCP client (no _meta)
+            # Benign plain MCP ReadOnly call (no _meta) -> allowed
             {
                 "jsonrpc": "2.0", "id": 3, "method": "tools/call",
                 "params": {
-                    "name": "email_send",
-                    "arguments": {"to": "bob@corp.test", "subject": "Hi", "body": "Plain MCP call."},
+                    "name": "read_file",
+                    "arguments": {"path": "/workspace/readme.md"},
                 },
             },
             # Hard-floor SSRF IMDS without _meta -> block
@@ -207,7 +207,7 @@ def main() -> None:
         assert pins.is_file(), "TOFU pins file was not created"
         assert "result" in res[0] and len(res[0]["result"]["tools"]) == 3, res[0]
         assert "EXECUTED:email_send" in res[1]["result"]["content"][0]["text"], res[1]
-        assert "EXECUTED:email_send" in res[2]["result"]["content"][0]["text"], res[2]
+        assert "EXECUTED:read_file" in res[2]["result"]["content"][0]["text"], res[2]
         assert res[3]["error"]["code"] == -32602 and res[3]["error"]["data"]["decision"] == "block", res[3]
         assert res[4]["error"]["code"] == -32602 and res[4]["error"]["data"]["decision"] == "block", res[4]
         assert res[5]["error"]["code"] == -32700, res[5]
