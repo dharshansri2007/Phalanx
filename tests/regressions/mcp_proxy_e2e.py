@@ -135,7 +135,11 @@ def session(bin_path: str, manifest: str, pins: Path, extra_flags: list[str], se
 
 
 def main() -> None:
-    bin_path = os.environ["PHALANX_BIN"]
+    bin_path = os.environ.get("PHALANX_BIN") or (
+        str(Path(os.environ["CARGO_TARGET_DIR"]) / "release" / "phalanx")
+        if os.environ.get("CARGO_TARGET_DIR")
+        else str(Path("target/release/phalanx"))
+    )
     manifest = os.environ.get("PHALANX_MANIFEST", "configs/tools.example.json")
 
     with tempfile.TemporaryDirectory() as tmp:
