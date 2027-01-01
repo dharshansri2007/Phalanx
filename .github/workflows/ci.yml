@@ -37,3 +37,8 @@ jobs:
           PHALANX_BIN: target/release/phalanx
           PHALANX_MANIFEST: configs/tools.example.json
         run: python3 tests/regressions/audit_v221.py
+      - name: Audit v2.2.3 regressions
+        env:
+          PHALANX_BIN: target/release/phalanx
+          PHALANX_MANIFEST: configs/tools.example.json
+        run: python3 tests/regressions/audit_v222.py
