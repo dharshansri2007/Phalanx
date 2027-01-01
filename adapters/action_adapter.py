@@ -13,7 +13,6 @@ import atexit
 import itertools
 import json
 import os
-import select
 import shutil
 import subprocess
 import tempfile
@@ -24,6 +23,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 
 _LOCK = threading.Lock()
 _WORKER: subprocess.Popen[str] | None = None
+_READER: threading.Thread | None = None
 _WORKER_KEY: tuple[str, ...] | None = None
 _REQ_COUNTER = itertools.count(1)
 
@@ -56,8 +56,9 @@ def _resolve_manifest_args() -> list[str]:
 
 
 def _close_worker() -> None:
-    global _WORKER, _WORKER_KEY
+    global _WORKER, _WORKER_KEY, _READER
     proc = _WORKER
+    reader, _READER = _READER, None
     _WORKER = None
     _WORKER_KEY = None
     if proc is not None:
@@ -71,14 +72,18 @@ def _close_worker() -> None:
         except Exception:
             pass
         try:
-            if proc.stdout:
-                proc.stdout.close()
-        except Exception:
-            pass
-        try:
             proc.wait(timeout=2)
         except Exception:
             pass
+        if reader is not None:
+            reader.join(1)
+        # Closing a stream another thread is still reading can deadlock.
+        if reader is None or not reader.is_alive():
+            try:
+                if proc.stdout:
+                    proc.stdout.close()
+            except Exception:
+                pass
 
 
 atexit.register(_close_worker)
@@ -92,20 +97,39 @@ def _check_oneshot(payload: str, binary: str, manifest_args: list[str]) -> str:
         subprocess.run(
             [binary, "check-action", "--input", str(in_path), "--output", str(out_path), *manifest_args],
             check=True,
+            timeout=_timeout_s(),
         )
         return out_path.read_text(encoding="utf-8").strip()
 
 
-def _wait_readable(stream, timeout_s: float) -> None:
-    if os.name == "nt":
-        return
-    try:
-        fd = stream.fileno()
-    except Exception:
-        return
-    ready, _, _ = select.select([fd], [], [], timeout_s)
-    if not ready:
+def _timeout_s() -> float:
+    return float(os.environ.get("PHALANX_SERVE_TIMEOUT", "15"))
+
+
+def _read_line(stream, timeout_s: float) -> str:
+    """`readline` with a deadline covering the whole line, on every platform.
+
+    `select` only reports that *some* bytes arrived, so a partial line could
+    block forever; it also does not work on Windows pipes.
+    """
+    global _READER
+    result: list[str] = []
+    failure: list[BaseException] = []
+
+    def run() -> None:
+        try:
+            result.append(stream.readline())
+        except BaseException as exc:  # re-raised in the caller
+            failure.append(exc)
+
+    _READER = threading.Thread(target=run, daemon=True)
+    _READER.start()
+    _READER.join(timeout_s)
+    if _READER.is_alive():
         raise TimeoutError(f"phalanx serve timed out after {timeout_s:.1f}s")
+    if failure:
+        raise failure[0]
+    return result[0]
 
 
 def _check_persistent(
@@ -114,7 +138,7 @@ def _check_persistent(
     manifest_args: list[str],
 ) -> str:
     global _WORKER, _WORKER_KEY
-    timeout_s = float(os.environ.get("PHALANX_SERVE_TIMEOUT", "15"))
+    timeout_s = _timeout_s()
 
     synthetic_id: str | None = None
     expected_id: str | None = None
@@ -155,8 +179,7 @@ def _check_persistent(
             try:
                 _WORKER.stdin.write(compact + "\n")
                 _WORKER.stdin.flush()
-                _wait_readable(_WORKER.stdout, timeout_s)
-                line = _WORKER.stdout.readline()
+                line = _read_line(_WORKER.stdout, timeout_s)
                 if not line:
                     raise BrokenPipeError("phalanx serve closed stdout unexpectedly")
                 resp = line.strip()
