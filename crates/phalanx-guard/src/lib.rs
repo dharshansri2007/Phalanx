@@ -586,13 +586,7 @@ pub fn evaluate_with_full_policy(
         .unwrap_or_else(|| infer_effect_from_tool_name(&call.name));
 
     if !matches!(call.arguments, Value::Object(_)) {
-        match evaluate_intent_for_tool(
-            &trusted_corpus,
-            &call.name,
-            effect_class,
-            grants,
-            &[],
-        ) {
+        match evaluate_intent_for_tool(&trusted_corpus, &call.name, effect_class, grants, &[]) {
             IntentVerdict::Authorized => {}
             IntentVerdict::Prohibited(msg) => {
                 overall_decision = overall_decision.max(Decision::Block);
