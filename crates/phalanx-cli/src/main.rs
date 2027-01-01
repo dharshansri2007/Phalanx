@@ -271,6 +271,11 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     };
 
+    if let Err(e) = validate_flags(cmd, &args[1..]) {
+        eprintln!("error: {e}");
+        return ExitCode::from(2);
+    }
+
     match cmd {
         "screen" => run_screen(),
         "guard" => run_guard(&args[1..]),
@@ -324,6 +329,66 @@ fn print_usage() {
             "  phalanx mcp-proxy    [--manifest <f>] [--pins <f>] [--tofu-pin] [--strict-tools] [--require-context] [--allow-ask] [--taint-policy block|ask] -- <cmd> [args...]"
         )
     );
+}
+
+/// A misspelt or value-less flag must not silently drop a manifest or pin file.
+fn validate_flags(cmd: &str, args: &[String]) -> Result<(), String> {
+    const AUDIT: &[&str] = &["--audit-log", "--head-file"];
+    const ATTEST: &[&str] = &["--attest-key", "--taint-policy"];
+    const POLICY: &[&str] = &["--manifest", "--pins"];
+    let (valued, switches, args): (Vec<&str>, &[&str], &[String]) = match cmd {
+        "check-action" | "serve" => (
+            [&["--input", "--output"], POLICY, AUDIT, ATTEST].concat(),
+            &["--require-attestation"],
+            args,
+        ),
+        "guard" => (
+            [POLICY, AUDIT, ATTEST].concat(),
+            &["--require-attestation"],
+            args,
+        ),
+        "check-text" => (vec!["--input", "--output"], &[], args),
+        "pin-tool" => (
+            vec!["--pins", "--name", "--description", "--schema"],
+            &[],
+            args,
+        ),
+        "attest" => (
+            vec!["--input", "--output", "--attest-key", "--mint-field"],
+            &[],
+            args,
+        ),
+        "run-plan" => (
+            [&["--input", "--output", "--attest-key"], POLICY].concat(),
+            &["--allow-ask"],
+            args,
+        ),
+        "verify-log" => (vec!["--head-file"], &[], args.get(1..).unwrap_or_default()),
+        "mcp-proxy" => (
+            [POLICY, ATTEST].concat(),
+            &[
+                "--tofu-pin",
+                "--strict-tools",
+                "--require-context",
+                "--allow-ask",
+                "--require-attestation",
+            ],
+            args.split(|a| a == "--").next().unwrap_or_default(),
+        ),
+        _ => return Ok(()),
+    };
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if valued.contains(&arg.as_str()) {
+            match iter.next() {
+                Some(v) if !v.starts_with("--") => {}
+                _ => return Err(format!("flag '{arg}' requires a value")),
+            }
+        } else if !switches.contains(&arg.as_str()) {
+            return Err(format!("unknown argument '{arg}' for '{cmd}'"));
+        }
+    }
+    Ok(())
 }
 
 fn parse_flag(args: &[String], flag: &str) -> Option<String> {

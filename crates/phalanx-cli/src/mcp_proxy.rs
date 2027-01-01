@@ -16,8 +16,9 @@ use phalanx_guard::ifc::SecurityLabel;
 use phalanx_guard::intent::{infer_effect_from_tool_name, IntentGrant};
 use phalanx_guard::manifest::{EffectClass, ToolManifest};
 use phalanx_guard::{
-    deserialize_no_dup_keys, evaluate_with_full_policy, ContextChunk, Decision, PolicyOptions,
-    SourceKind, TaintPolicy, ToolCall, ToolDefinition, ToolPinRegistry, TrustLevel,
+    deserialize_no_dup_keys, evaluate_with_full_policy, screen_resource_uri, ContextChunk,
+    Decision, PolicyOptions, SourceKind, TaintPolicy, ToolCall, ToolDefinition, ToolPinRegistry,
+    TrustLevel,
 };
 use phalanx_signals::analyze_text;
 use serde::Deserialize;
@@ -172,6 +173,12 @@ fn screen_value_strings(val: &Value, path: &str, hits: &mut Vec<String>) {
         }
         Value::Object(map) => {
             for (k, v) in map {
+                // Property *names* reach the model too.
+                if analyze_text(&k.replace(['_', '-'], " ")).has_high_severity() {
+                    hits.push(format!(
+                        "{path} has a key with high-severity injection signals"
+                    ));
+                }
                 screen_value_strings(v, &format!("{path}.{k}"), hits);
             }
         }
@@ -179,12 +186,33 @@ fn screen_value_strings(val: &Value, path: &str, hits: &mut Vec<String>) {
     }
 }
 
+/// True when `method` is a string no server could reasonably read as a
+/// differently spelled guarded method.
+fn is_canonical_method(method: &Value) -> bool {
+    const GUARDED: [&str; 4] = [
+        "tools/call",
+        "tools/list",
+        "resources/read",
+        "resources/subscribe",
+    ];
+    method.as_str().is_some_and(|m| {
+        m.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_-./$".contains(c))
+            && !GUARDED.iter().any(|g| {
+                m != *g
+                    && m.trim_matches('/')
+                        .replace("//", "/")
+                        .eq_ignore_ascii_case(g)
+            })
+    })
+}
+
 /// Strip private `dev.phalanx/*` metadata before forwarding a JSON-RPC call downstream.
 fn strip_phalanx_meta(msg: &mut Value) {
     if let Some(params) = msg.get_mut("params").and_then(Value::as_object_mut) {
         let remove_meta = if let Some(meta) = params.get_mut("_meta").and_then(Value::as_object_mut)
         {
-            meta.retain(|k, _| !k.starts_with("dev.phalanx/"));
+            meta.retain(|k, _| !k.to_ascii_lowercase().starts_with("dev.phalanx/"));
             meta.is_empty()
         } else {
             false
@@ -228,7 +256,19 @@ fn inspect_tools_list_response(
             .get("description")
             .and_then(Value::as_str)
             .unwrap_or("");
-        let schema = tool.get("inputSchema").cloned().unwrap_or(Value::Null);
+        let mut schema = tool.get("inputSchema").cloned().unwrap_or(Value::Null);
+        // Pin every other field as well (title, annotations, outputSchema...).
+        // Tools without them keep the same hash as before.
+        let extra: serde_json::Map<String, Value> = tool
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(k, _)| !matches!(k.as_str(), "name" | "description" | "inputSchema"))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        if !extra.is_empty() {
+            schema = json!({"inputSchema": schema, "extra": extra});
+        }
 
         if strict_tools {
             let mut screen_hits = Vec::new();
@@ -481,6 +521,17 @@ fn evaluate_tools_call(
     if report.decision == Decision::Block {
         return Err((Decision::Block, report.reasons, tool_name.to_string()));
     }
+    // A tool name is not evidence of what a tool does, so a plain client gets
+    // nothing through without a manifest.
+    if cfg.manifest.is_none() && !cfg.allow_ask {
+        return Err((
+            Decision::Ask,
+            vec![format!(
+                "tool '{tool_name}' cannot be classified without a manifest or user context"
+            )],
+            tool_name.to_string(),
+        ));
+    }
     let effect_class = if let Some(ref m) = cfg.manifest {
         match m.get_tool(tool_name) {
             None => {
@@ -524,9 +575,44 @@ fn evaluate_tools_call(
         ));
     }
 
+    // A "read" of an arbitrary URL can carry data out in the address itself.
+    if contains_url(&call.arguments) && !cfg.allow_ask {
+        return Err((
+            Decision::Ask,
+            vec![format!(
+                "tool '{tool_name}' would contact a URL; requires user context"
+            )],
+            tool_name.to_string(),
+        ));
+    }
+
     eprintln!(
         "[phalanx mcp-proxy] allow (read-only hard-floor mode, no dev.phalanx/user_instruction) -> {tool_name}"
     );
+    Ok(())
+}
+
+fn contains_url(val: &Value) -> bool {
+    match val {
+        Value::String(s) => s.contains("://") || s.trim_start().starts_with("//"),
+        Value::Array(items) => items.iter().any(contains_url),
+        Value::Object(map) => map.values().any(contains_url),
+        _ => false,
+    }
+}
+
+/// Guard `resources/*` requests, which reach files and URLs without a tool call.
+fn evaluate_resource(msg: &Value, cfg: &McpProxyConfig) -> Result<(), String> {
+    let Some(uri) = msg.pointer("/params/uri").and_then(Value::as_str) else {
+        return Err("resource request missing string params.uri".into());
+    };
+    if let Some(reason) = screen_resource_uri(uri, cfg.manifest.as_ref()) {
+        return Err(reason);
+    }
+    let lower = uri.to_ascii_lowercase();
+    if (lower.starts_with("http:") || lower.starts_with("https:")) && !cfg.allow_ask {
+        return Err("remote resource URL requires confirmation".into());
+    }
     Ok(())
 }
 
@@ -667,6 +753,20 @@ pub fn run_mcp_proxy(cfg: McpProxyConfig) -> ExitCode {
             continue;
         }
 
+        // A lenient server may read "Tools/Call" or "tools/call " as a guarded
+        // method, so only canonical spellings are forwarded.
+        if msg.get("method").is_some_and(|m| !is_canonical_method(m)) {
+            eprintln!("[phalanx mcp-proxy] rejected non-canonical JSON-RPC method");
+            let err = jsonrpc_error(
+                msg.get("id").cloned().unwrap_or(Value::Null),
+                -32600,
+                "Phalanx rejected a non-canonical JSON-RPC method name",
+                Some(json!({"guard": "phalanx", "decision": "block"})),
+            );
+            write_json_line(&out_writer, &err);
+            continue;
+        }
+
         let method = msg
             .get("method")
             .and_then(Value::as_str)
@@ -702,9 +802,23 @@ pub fn run_mcp_proxy(cfg: McpProxyConfig) -> ExitCode {
                 }
                 continue;
             }
-            // Strip private dev.phalanx/* context/MACs before forwarding to downstream server.
-            strip_phalanx_meta(&mut msg);
+        } else if matches!(method.as_str(), "resources/read" | "resources/subscribe") {
+            if let Err(reason) = evaluate_resource(&msg, &cfg) {
+                eprintln!("[phalanx mcp-proxy] block {method}: {reason}");
+                if let Some(id) = id_opt {
+                    let err = jsonrpc_error(
+                        id,
+                        -32602,
+                        format!("Phalanx blocked {method}: {reason}"),
+                        Some(json!({"guard": "phalanx", "decision": "block"})),
+                    );
+                    write_json_line(&out_writer, &err);
+                }
+                continue;
+            }
         }
+        // Private context and MACs never go downstream, whatever the method.
+        strip_phalanx_meta(&mut msg);
 
         if let Some(ref id) = id_opt {
             if !method.is_empty() {
