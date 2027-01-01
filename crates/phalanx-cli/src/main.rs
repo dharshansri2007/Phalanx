@@ -1093,6 +1093,19 @@ fn sign_input_chunk(key: &[u8], frag_id: &str, source: SourceKind, c: &mut Input
     c.attestation_mac = Some(env.attestation_mac);
 }
 
+/// Content digest of the signed fragment named `frag_id`, or empty when the
+/// event has no such fragment (the handle then binds to nothing).
+fn fragment_digest(event: &ActionEvent, frag_id: &str) -> String {
+    event
+        .context
+        .iter()
+        .chain(event.memory.iter())
+        .chain(event.prior_sessions.iter().flat_map(|s| s.context.iter()))
+        .find(|c| c.fragment_id.as_deref() == Some(frag_id))
+        .and_then(|c| c.content_sha256.clone())
+        .unwrap_or_default()
+}
+
 fn run_attest(args: &[String]) -> ExitCode {
     let (Some(in_path), Some(out_path)) =
         (parse_flag(args, "--input"), parse_flag(args, "--output"))
@@ -1160,9 +1173,10 @@ fn run_attest(args: &[String]) -> ExitCode {
             eprintln!("invalid --mint-field '{spec}' (expected <frag_id>:<field_path>=<value>)");
             return ExitCode::from(2);
         };
+        let digest = fragment_digest(&event, frag_id);
         event
             .attested_fields
-            .push(mint_field(&key, frag_id, field_path, val));
+            .push(mint_field(&key, frag_id, &digest, field_path, val));
     }
 
     match serde_json::to_string_pretty(&event) {
