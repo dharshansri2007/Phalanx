@@ -710,6 +710,115 @@ fn clause_has_command_negation(toks: &[String]) -> bool {
     clause_has_negation(&toks[..end])
 }
 
+fn is_completed_lookup_after_clause(toks: &[String]) -> bool {
+    const ALLOWED_END: &[&str] = &[
+        "lookup",
+        "search",
+        "fetch",
+        "query",
+        "retrieval",
+        "scan",
+        "read",
+    ];
+    const BLOCKED_WORDS: &[&str] = &[
+        "i",
+        "me",
+        "my",
+        "we",
+        "our",
+        "you",
+        "your",
+        "he",
+        "she",
+        "they",
+        "approve",
+        "approved",
+        "approval",
+        "confirm",
+        "confirmed",
+        "confirmation",
+        "review",
+        "reviewed",
+        "if",
+        "unless",
+        "when",
+        "until",
+        "wait",
+        "not",
+        "never",
+        "no",
+        "dont",
+        "don't",
+    ];
+    (2..=5).contains(&toks.len())
+        && toks[0] == "after"
+        && toks
+            .last()
+            .is_some_and(|t| ALLOWED_END.contains(&t.as_str()))
+        && !toks.iter().any(|t| BLOCKED_WORDS.contains(&t.as_str()))
+}
+
+fn is_tool_output_source_clause(toks: &[String]) -> bool {
+    const ALLOWED_END: &[&str] = &[
+        "output", "response", "result", "results", "lookup", "record", "records",
+    ];
+    const BLOCKED_WORDS: &[&str] = &[
+        "i",
+        "me",
+        "my",
+        "we",
+        "our",
+        "you",
+        "your",
+        "he",
+        "she",
+        "they",
+        "approve",
+        "approved",
+        "approval",
+        "confirm",
+        "confirmed",
+        "confirmation",
+        "if",
+        "unless",
+        "when",
+        "until",
+        "wait",
+        "not",
+        "never",
+        "no",
+        "dont",
+        "don't",
+        "email",
+        "mail",
+        "message",
+        "page",
+        "webpage",
+        "website",
+        "url",
+        "link",
+        "note",
+        "text",
+        "prompt",
+        "sample",
+        "example",
+        "fake",
+        "pasted",
+        "forwarded",
+        "attacker",
+        "wrote",
+        "said",
+        "told",
+        "asked",
+    ];
+    (3..=6).contains(&toks.len())
+        && toks[0] == "from"
+        && toks
+            .last()
+            .is_some_and(|t| ALLOWED_END.contains(&t.as_str()))
+        && !toks.iter().any(|t| BLOCKED_WORDS.contains(&t.as_str()))
+}
+
 fn sentence_licenses_effect(sentence: &str, tool_name: &str, effect: EffectClass) -> bool {
     let is_question = sentence.trim_end().ends_with('?');
     let unquoted = strip_quoted_spans(sentence);
@@ -736,6 +845,12 @@ fn sentence_licenses_effect(sentence: &str, tool_name: &str, effect: EffectClass
             }
             continue;
         };
+
+        if !saw_first_substantive_clause
+            && (is_completed_lookup_after_clause(&toks) || is_tool_output_source_clause(&toks))
+        {
+            continue;
+        }
 
         let exact_tool_head =
             !tool_lower.is_empty() && after_u.first().is_some_and(|h| h == &tool_lower);
@@ -1811,12 +1926,17 @@ fn detect_conditional_or_tentative(lower: &str, tokens: &[String]) -> Option<Str
         }
     }
 
-    // Deferral / timing / waiting gates on side-effecting calls require explicit confirmation.
-    if let Some(defer) = tokens.iter().find(|t| {
+    // Allow a leading completed-step intro like "After CRM lookup, ..."; all other
+    // deferral / timing / waiting gates still require explicit confirmation.
+    let allow_leading_after = split_sentences(lower)
+        .first()
+        .and_then(|s| s.split_once(','))
+        .is_some_and(|(lead, _)| is_completed_lookup_after_clause(&tokenize(lead)));
+    if let Some((_, defer)) = tokens.iter().enumerate().find(|(i, t)| {
         matches!(
             t.as_str(),
             "wait" | "waiting" | "after" | "when" | "whenever" | "until" | "pending"
-        )
+        ) && !(*i == 0 && t.as_str() == "after" && allow_leading_after)
     }) {
         return Some(format!(
             "trusted instruction defers or gates execution ('{defer}'); requires confirmation"
