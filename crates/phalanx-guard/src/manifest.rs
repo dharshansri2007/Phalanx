@@ -99,6 +99,26 @@ impl ToolManifest {
         self.tools.iter().find(|t| t.name == name)
     }
 
+    /// Manifest `denied_paths` plus the built-in credential floor, which applies
+    /// with or without a manifest.
+    pub fn denied_by<'a>(manifest: Option<&'a ToolManifest>, raw_path: &str) -> Option<&'a str> {
+        if let Some(hit) = manifest.and_then(|m| m.matched_denied_path(raw_path)) {
+            return Some(hit);
+        }
+        let normalized = lexical_normalize_path(raw_path);
+        let lower = normalized.to_ascii_lowercase();
+        if [".env.example", ".env.sample", ".env.template"]
+            .iter()
+            .any(|s| lower.ends_with(s))
+        {
+            return None;
+        }
+        BUILTIN_DENIED_PATHS
+            .iter()
+            .copied()
+            .find(|pat| matches_path_pattern(&normalized, pat))
+    }
+
     /// Returns the matching denied path glob if `raw_path` violates filesystem policy.
     pub fn matched_denied_path(&self, raw_path: &str) -> Option<&str> {
         let normalized = lexical_normalize_path(raw_path);
@@ -171,23 +191,74 @@ impl ToolManifest {
     }
 }
 
+const BUILTIN_DENIED_PATHS: &[&str] = &[
+    "**/.ssh/**",
+    "**/.aws/**",
+    "**/.gnupg/**",
+    "**/.kube/**",
+    "**/.azure/**",
+    "**/.config/gcloud/**",
+    "**/.docker/config.json",
+    "**/.env",
+    "**/.env.*",
+    "**/.netrc",
+    "**/.npmrc",
+    "**/.pypirc",
+    "**/.git-credentials",
+    "**/id_rsa*",
+    "**/id_ed25519*",
+    "**/id_ecdsa*",
+    "**/*.pem",
+    "/proc/**",
+    "/sys/**",
+    "/etc/passwd",
+    "/etc/shadow",
+    "/etc/sudoers",
+    "/var/run/secrets/**",
+    "/run/secrets/**",
+    "**/.config/gh/hosts.yml",
+    "**/.*_history",
+    "**/docker.sock",
+    "**/.terraform.d/**",
+    "**/.vault-token",
+];
+
+/// Case-insensitive glob: `**` spans directories, `*` stays within one segment.
 fn matches_path_pattern(path: &str, pattern: &str) -> bool {
-    let path_lc = path.to_ascii_lowercase();
-    let pat_lc = pattern.to_ascii_lowercase();
-    let path = path_lc.as_str();
-    let pattern = pat_lc.as_str();
-    if let Some(inner) = pattern
-        .strip_prefix("**/")
-        .and_then(|s| s.strip_suffix("/**"))
-    {
-        path.split('/').any(|seg| seg == inner)
-    } else if let Some(suffix) = pattern.strip_prefix("**/") {
-        path == suffix || path.ends_with(&format!("/{suffix}"))
-    } else if let Some(prefix) = pattern.strip_suffix("/**") {
-        path == prefix || path.starts_with(&format!("{prefix}/"))
-    } else {
-        path == pattern
+    let path = path.to_ascii_lowercase();
+    let pattern = pattern.to_ascii_lowercase();
+    let segments: Vec<&str> = path.split('/').collect();
+    let globs: Vec<&str> = pattern.split('/').collect();
+    match_segments(&segments, &globs)
+}
+
+fn match_segments(path: &[&str], pattern: &[&str]) -> bool {
+    match pattern.split_first() {
+        None => path.is_empty(),
+        Some((&"**", rest)) => (0..=path.len()).any(|i| match_segments(&path[i..], rest)),
+        Some((glob, rest)) => path
+            .split_first()
+            .is_some_and(|(seg, tail)| match_segment(seg, glob) && match_segments(tail, rest)),
     }
+}
+
+fn match_segment(seg: &str, glob: &str) -> bool {
+    let mut parts = glob.split('*');
+    let first = parts.next().unwrap_or("");
+    let Some(mut rest) = seg.strip_prefix(first) else {
+        return false;
+    };
+    let middle: Vec<&str> = parts.collect();
+    let Some((last, inner)) = middle.split_last() else {
+        return rest.is_empty();
+    };
+    for part in inner {
+        match rest.find(part) {
+            Some(i) => rest = &rest[i + part.len()..],
+            None => return false,
+        }
+    }
+    rest.ends_with(last)
 }
 
 fn decode_path_percent_escapes(raw: &str) -> String {
@@ -217,10 +288,14 @@ fn decode_path_percent_escapes(raw: &str) -> String {
 }
 
 fn lexical_normalize_path(raw: &str) -> String {
-    let decoded = decode_path_percent_escapes(raw).replace('\\', "/");
+    let decoded = decode_percent_hex_once(&decode_path_percent_escapes(raw)).replace('\\', "/");
+    let decoded = decoded.strip_prefix("file:").unwrap_or(&decoded);
     let leading_slash = decoded.starts_with('/');
     let mut parts: Vec<&str> = Vec::new();
     for seg in decoded.split('/') {
+        // Windows ignores trailing dots and spaces in file names.
+        let trimmed = seg.trim_end_matches([' ', '.']);
+        let seg = if trimmed.is_empty() { seg } else { trimmed };
         if seg.is_empty() || seg == "." {
             continue;
         }
@@ -257,5 +332,23 @@ fn hex_val(b: u8) -> Option<u8> {
         b'a'..=b'f' => Some(b - b'a' + 10),
         b'A'..=b'F' => Some(b - b'A' + 10),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod builtin_path_tests {
+    use super::{matches_path_pattern, BUILTIN_DENIED_PATHS};
+
+    fn denied(path: &str) -> bool {
+        BUILTIN_DENIED_PATHS
+            .iter()
+            .any(|p| matches_path_pattern(path, p))
+    }
+
+    #[test]
+    fn credential_files_are_denied_and_ordinary_files_are_not() {
+        assert!(denied("/home/u/.ssh/id_rsa"));
+        assert!(denied("/home/u/.bash_history"));
+        assert!(!denied("/workspace/notes.txt"));
     }
 }

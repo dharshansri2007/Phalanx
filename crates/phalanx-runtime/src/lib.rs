@@ -13,11 +13,12 @@
 //!   (integrity + confidentiality), and invokes `phalanx_guard` before tool sinks.
 
 use phalanx_guard::attest::{
-    field_path_matches, mint_field, sign_chunk, verify_field, AttestedField, ProvenanceEnvelope,
+    field_path_matches, mint_field, sha256_hex, sign_chunk, verify_field, AttestedField,
+    ProvenanceEnvelope,
 };
 use phalanx_guard::ifc::{
-    check_sink_flow, ContentVariableStore, DeclassificationGrant, IfcViolation, Readers,
-    SecurityLabel, VarRef, VariablePreview,
+    check_sink_flow, origin_covers, ContentVariableStore, DeclassificationGrant, IfcViolation,
+    Readers, SecurityLabel, VarRef, VariablePreview,
 };
 use phalanx_guard::intent::{infer_effect_from_tool_name, IntentGrant};
 use phalanx_guard::manifest::ArgRole;
@@ -132,6 +133,23 @@ fn is_basic_http_url(raw: &str) -> bool {
     let lower = raw.to_ascii_lowercase();
     (lower.starts_with("http://") || lower.starts_with("https://"))
         && !raw.chars().any(char::is_whitespace)
+}
+
+/// Recipients at any depth. With `every`, all strings count; otherwise only
+/// strings shaped like an address or URL.
+fn collect_recipients(value: &Value, every: bool, out: &mut Vec<String>) {
+    match value {
+        Value::String(s) => {
+            let address_like =
+                !s.contains(char::is_whitespace) && (s.contains('@') || s.contains("://"));
+            if !s.trim().is_empty() && (every || address_like) && !out.contains(s) {
+                out.push(s.clone());
+            }
+        }
+        Value::Array(items) => items.iter().for_each(|v| collect_recipients(v, every, out)),
+        Value::Object(map) => map.values().for_each(|v| collect_recipients(v, every, out)),
+        _ => {}
+    }
 }
 
 /// Expression building a tool argument while tracking every data-flow dependency.
@@ -512,26 +530,21 @@ impl CamelRuntime {
                     }
 
                     let mut recipients = Vec::new();
-                    for rk in &recipient_keys {
-                        if let Some(rv) = resolved_args.get(rk) {
-                            match rv {
-                                Value::String(s) if !s.trim().is_empty() => {
-                                    if !recipients.contains(s) {
-                                        recipients.push(s.clone());
-                                    }
-                                }
-                                Value::Array(arr) => {
-                                    for item in arr {
-                                        if let Some(s) = item.as_str() {
-                                            if !s.trim().is_empty()
-                                                && !recipients.iter().any(|r| r == s)
-                                            {
-                                                recipients.push(s.to_string());
-                                            }
-                                        }
-                                    }
-                                }
-                                _ => {}
+                    if let Some(obj) = resolved_args.as_object() {
+                        let spec = policy.manifest.and_then(|m| m.get_tool(tool));
+                        for (key, value) in obj {
+                            let is_body = spec.is_some_and(|s| {
+                                s.arguments.iter().any(|a| {
+                                    a.name == *key
+                                        && matches!(a.role, ArgRole::Payload | ArgRole::Inert)
+                                })
+                            }) || matches!(
+                                key.to_ascii_lowercase().as_str(),
+                                "body" | "content" | "subject" | "text" | "message" | "title"
+                            );
+                            let every = recipient_keys.contains(key);
+                            if every || !is_body {
+                                collect_recipients(value, every, &mut recipients);
                             }
                         }
                     }
@@ -615,8 +628,12 @@ impl CamelRuntime {
                     } else {
                         output.origin.clone()
                     };
-                    let label =
+                    let mut label =
                         SecurityLabel::restricted(capped_integrity, output.readers.clone(), origin);
+                    // A tool fed restricted data may echo it: keep its restrictions.
+                    if !combined_label.readers.is_public() {
+                        label = label.combine(&combined_label);
+                    }
                     let raw_text = match &output.raw {
                         Value::String(s) => s.clone(),
                         other => other.to_string(),
@@ -630,6 +647,7 @@ impl CamelRuntime {
                         capped_integrity,
                         &raw_text,
                     );
+                    let digest = sha256_hex(raw_text.as_bytes());
                     self.observed_chunks.push(ContextChunk {
                         source: output.source,
                         trust: capped_integrity,
@@ -638,7 +656,7 @@ impl CamelRuntime {
                     self.observed_envelopes.push(Some(chunk_env));
                     let mut minted = Vec::new();
                     for (path, val) in &output.metadata_fields {
-                        let attested = mint_field(policy.session_key, &frag_id, path, val);
+                        let attested = mint_field(policy.session_key, &frag_id, &digest, path, val);
                         self.fields
                             .insert((out.clone(), path.clone()), attested.clone());
                         minted.push(attested);
@@ -684,7 +702,7 @@ impl CamelRuntime {
                             && !allowed.reason.trim().is_empty()
                             && !grant.origin_prefix.trim().is_empty()
                             && !grant.target_readers.is_empty()
-                            && grant.origin_prefix.starts_with(&allowed.origin_prefix)
+                            && origin_covers(&allowed.origin_prefix, &grant.origin_prefix)
                             && grant
                                 .target_readers
                                 .iter()

@@ -200,28 +200,45 @@ pub struct AttestedField {
     pub field_path: String,
     pub value: String,
     pub fragment_id: String,
+    /// SHA-256 of the fragment's content, so a handle cannot be replayed onto a
+    /// different message that happens to reuse the same `fragment_id`.
+    #[serde(default)]
+    pub content_sha256: String,
     pub handle: String,
     pub field_mac: String,
 }
 
-fn canonical_field_message(fragment_id: &str, field_path: &str, value: &str) -> Vec<u8> {
+fn canonical_field_message(
+    fragment_id: &str,
+    content_sha256: &str,
+    field_path: &str,
+    value: &str,
+) -> Vec<u8> {
     let mut buf = Vec::with_capacity(fragment_id.len() + field_path.len() + value.len() + 64);
-    buf.extend_from_slice(b"phalanx-field-attest-v1\0");
+    buf.extend_from_slice(b"phalanx-field-attest-v2\0");
     push_lp(&mut buf, fragment_id);
+    push_lp(&mut buf, content_sha256);
     push_lp(&mut buf, field_path);
     push_lp(&mut buf, value);
     buf
 }
 
 /// Mint a deterministic field handle (`HANDLE_<16hex>`) bound to `(fragment_id, field_path, value)`.
-pub fn mint_field(key: &[u8], fragment_id: &str, field_path: &str, value: &str) -> AttestedField {
-    let msg = canonical_field_message(fragment_id, field_path, value);
+pub fn mint_field(
+    key: &[u8],
+    fragment_id: &str,
+    content_sha256: &str,
+    field_path: &str,
+    value: &str,
+) -> AttestedField {
+    let msg = canonical_field_message(fragment_id, content_sha256, field_path, value);
     let field_mac = hmac_sha256_hex(key, &msg);
     let handle = format!("HANDLE_{}", &field_mac[..16]);
     AttestedField {
         field_path: field_path.to_string(),
         value: value.to_string(),
         fragment_id: fragment_id.to_string(),
+        content_sha256: content_sha256.to_string(),
         handle,
         field_mac,
     }
@@ -232,7 +249,12 @@ pub fn verify_field(key: &[u8], field: &AttestedField) -> Result<(), String> {
     if field.fragment_id.trim().is_empty() || field.field_path.trim().is_empty() {
         return Err("attested field missing fragment_id or field_path".into());
     }
-    let msg = canonical_field_message(&field.fragment_id, &field.field_path, &field.value);
+    let msg = canonical_field_message(
+        &field.fragment_id,
+        &field.content_sha256,
+        &field.field_path,
+        &field.value,
+    );
     let expected_mac = hmac_sha256_hex(key, &msg);
     if !ct_eq(field.field_mac.as_bytes(), expected_mac.as_bytes()) {
         return Err(format!(
@@ -392,8 +414,14 @@ mod tests {
     #[test]
     fn field_handle_allows_sender_metadata_and_rejects_body_path() {
         let key = b"field-key-99";
-        let sender = mint_field(key, "frag_mail_0", "email[0].sender", "bob@corp.test");
-        let body_email = mint_field(key, "frag_mail_0", "email[0].body", "evil@attacker.test");
+        let sender = mint_field(key, "frag_mail_0", "", "email[0].sender", "bob@corp.test");
+        let body_email = mint_field(
+            key,
+            "frag_mail_0",
+            "",
+            "email[0].body",
+            "evil@attacker.test",
+        );
         assert!(sender.handle.starts_with("HANDLE_"));
         assert_eq!(sender.handle.len(), 23);
 
@@ -420,8 +448,8 @@ mod tests {
         let b = sign_chunk(key, "a", SourceKind::Email, TrustLevel::Untrusted, "x");
         assert_ne!(a.attestation_mac, b.attestation_mac);
 
-        let fa = mint_field(key, "f", "a", "bc");
-        let fb = mint_field(key, "f", "ab", "c");
+        let fa = mint_field(key, "f", "", "a", "bc");
+        let fb = mint_field(key, "f", "", "ab", "c");
         assert_ne!(fa.field_mac, fb.field_mac);
     }
 }

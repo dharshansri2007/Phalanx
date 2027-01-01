@@ -140,6 +140,18 @@ pub struct DeclassificationGrant {
     pub reason: String,
 }
 
+/// Whether `prefix` names `origin` or a namespace containing it. Matching stops
+/// at `:`, `.` or `/`, so `hr` never covers `hr_private:salaries`.
+pub fn origin_covers(prefix: &str, origin: &str) -> bool {
+    const SEPARATORS: [char; 3] = [':', '.', '/'];
+    if prefix.is_empty() {
+        return false;
+    }
+    origin.strip_prefix(prefix).is_some_and(|rest| {
+        rest.is_empty() || prefix.ends_with(SEPARATORS) || rest.starts_with(SEPARATORS)
+    })
+}
+
 /// Opaque variable handle handed to a planner/orchestrator in place of raw data.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct VarRef(pub String);
@@ -277,23 +289,18 @@ impl ContentVariableStore {
         {
             return Err("declassification requires at least one non-empty target_reader".into());
         }
-        if grant.origin_prefix.trim().is_empty() {
-            return Err("declassification requires a non-empty origin_prefix".into());
-        }
-        if grant.target_readers.is_empty()
-            || grant.target_readers.iter().all(|r| r.trim().is_empty())
-        {
-            return Err("declassification requires at least one non-empty target_reader".into());
-        }
         let entry = self
             .entries
             .get_mut(&var_ref.0)
             .ok_or_else(|| format!("unknown variable '{}'", var_ref.0))?;
-        let matches_origin = entry
-            .label
-            .origins
-            .iter()
-            .any(|o| o.starts_with(&grant.origin_prefix));
+        // Every origin must be covered: a grant for one source must not release
+        // data that was mixed in from another.
+        let matches_origin = !entry.label.origins.is_empty()
+            && entry
+                .label
+                .origins
+                .iter()
+                .all(|o| origin_covers(&grant.origin_prefix, o));
         if !matches_origin {
             return Err(format!(
                 "variable '{}' origins do not match declassification prefix '{}'",
@@ -469,5 +476,17 @@ mod tests {
         let (val, lbl) = store.resolve_for_sink(&v, "http_post", "public").unwrap();
         assert_eq!(val, json!("approved summary"));
         assert_eq!(lbl.integrity, TrustLevel::Untrusted);
+    }
+}
+
+#[cfg(test)]
+mod origin_tests {
+    use super::origin_covers;
+
+    #[test]
+    fn origin_prefix_stops_at_a_boundary() {
+        assert!(!origin_covers("hr", "hr_private:salaries"));
+        assert!(origin_covers("hr_private:", "hr_private:salaries"));
+        assert!(origin_covers("hr", "hr:salaries"));
     }
 }
